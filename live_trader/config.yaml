@@ -1,0 +1,44 @@
+trading:
+  mode: paper            # paper | live
+  run_time: "21:00"      # UTC time to run daily (after US market close)
+
+universe:
+  stocks:
+    - AAPL
+    - MSFT
+    - GOOGL
+    - AMZN
+    - NVDA
+    - SPY
+    - QQQ
+  crypto:
+    - BTC/USDT
+    - ETH/USDT
+    - SOL/USDT
+
+strategy:
+  active: rsi_mean_reversion   # ma_crossover | rsi_mean_reversion | momentum
+  ma_crossover:
+    short_window: 10
+    long_window: 30
+  rsi_mean_reversion:
+    rsi_period: 14
+    oversold: 30
+    overbought: 70
+    lookback_days: 60
+  momentum:
+    lookback_days: 20
+    top_n: 3              # buy top N momentum symbols
+
+risk:
+  starting_capital: 10000.0
+  max_position_pct: 0.20     # max 20% of portfolio per symbol
+  max_open_positions: 5
+  max_drawdown_pct: 0.15     # halt trading if portfolio drawdown > 15%
+  stop_loss_pct: 0.05        # exit if position down 5%
+  take_profit_pct: 0.15      # exit if position up 15%
+  commission_rate: 0.001     # 0.1% per trade
+
+data:
+  stock_lookback_days: 90    # days of history to fetch for signals
+  crypto_exchange: binance   # ccxt exchange id for crypto
