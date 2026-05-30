@@ -1,106 +1,75 @@
-# Python Backtesting Engine
+# Stock System
 
-A simple, clean backtesting engine for quantitative trading strategies.  
-Built with pandas, numpy, and matplotlib — no heavyweight frameworks.
+A full-stack quantitative trading system with a backtesting engine, a live paper/live trading bot, and a Next.js dashboard for monitoring investment progress in real time.
 
 ---
 
-## Project Structure
+## Modules
+
+| Module | Description |
+|--------|-------------|
+| `backtesting_engine/` | Offline strategy backtester with CSV data |
+| `live_trader/` | Daily automated trading bot (paper & live) |
+| `dashboard/` | Next.js web UI to monitor portfolio live |
+
+---
+
+## Backtesting Engine
+
+A clean backtesting framework for quantitative strategies.  
+Built with pandas, numpy, and matplotlib — no heavyweight frameworks.
+
+### Structure
 
 ```
 backtesting_engine/
 ├── data/
 │   └── sample_data.csv          # Sample AAPL-like OHLCV data (2020)
 ├── strategies/
-│   └── moving_average_crossover.py   # Signal generation logic
+│   └── moving_average_crossover.py
 ├── engine.py                    # Core backtest loop
 ├── portfolio.py                 # Cash, position, and trade tracking
 ├── metrics.py                   # Performance statistics
-├── main.py                      # Entry point (CLI)
-├── requirements.txt
+├── main.py                      # CLI entry point
+└── requirements.txt
 results/                         # Auto-created on first run
 ├── trades.csv
 ├── equity_curve.csv
 └── equity_curve.png
 ```
 
----
-
-## Setup
-
-### 1. Create a virtual environment (recommended)
+### Setup
 
 ```bash
 cd backtesting_engine
 python3 -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-```
-
-### 2. Install dependencies
-
-```bash
+source venv/bin/activate
 pip install -r requirements.txt
 ```
 
----
-
-## Running the Backtest
-
-### Quick start with sample data
+### Run
 
 ```bash
-cd backtesting_engine
-python main.py
+python main.py                                # sample data, default params
+python main.py --csv data/your_data.csv       # your own OHLCV CSV
+python main.py --short 5 --long 20 --capital 50000
+python main.py --help                         # full option list
 ```
 
-### Using your own CSV file
+### Options
 
-Your CSV must have these columns: `Date, Open, High, Low, Close, Volume`
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--csv` | sample_data.csv | Path to OHLCV CSV |
+| `--short` | 10 | Short MA window (days) |
+| `--long` | 30 | Long MA window (days) |
+| `--capital` | 10000 | Starting capital ($) |
+| `--size` | 1.0 | Position size fraction |
+| `--comm` | 0.001 | Commission rate |
+| `--slip` | 0.001 | Slippage rate |
+| `--no-plot` | — | Skip matplotlib chart |
 
-```bash
-python main.py --csv data/your_data.csv
-```
-
-### Full list of options
-
-```
-python main.py --help
-
-  --csv       Path to OHLCV CSV file          (default: data/sample_data.csv)
-  --short     Short moving average window      (default: 10 days)
-  --long      Long moving average window       (default: 30 days)
-  --capital   Starting capital in dollars      (default: $10,000)
-  --size      Position size as fraction 0-1    (default: 1.0 = fully invested)
-  --comm      Commission rate per trade        (default: 0.001 = 0.1%)
-  --slip      Slippage rate per trade          (default: 0.001 = 0.1%)
-  --no-plot   Skip the matplotlib chart
-```
-
-### Example with custom parameters
-
-```bash
-python main.py \
-  --csv data/sample_data.csv \
-  --short 5 \
-  --long 20 \
-  --capital 50000 \
-  --comm 0.0005 \
-  --slip 0.0005
-```
-
----
-
-## Output
-
-After running, you'll find in the `results/` folder:
-
-| File | Contents |
-|------|----------|
-| `trades.csv` | Entry/exit dates, prices, shares, P&L, return % per trade |
-| `equity_curve.csv` | Daily portfolio value |
-| `equity_curve.png` | Two-panel chart: price + signals / equity curve |
-
-**Console output** shows a performance summary:
+### Output
 
 ```
 =============================================
@@ -122,32 +91,143 @@ After running, you'll find in the `results/` folder:
 
 ---
 
-## How It Works
+## Live Trader
 
-1. **Data loading** (`engine.py`) — reads your CSV, validates columns, sorts by date.
-2. **Signal generation** (`strategies/moving_average_crossover.py`) — computes short and long SMAs, marks the crossover days as buy (+1) or sell (-1) signals.
-3. **Backtest loop** (`engine.py → run_backtest`) — walks through each trading day, calls `portfolio.buy()` or `portfolio.sell()` when a signal fires.
-4. **Portfolio** (`portfolio.py`) — tracks cash, open position, applies commission and slippage, records every trade.
-5. **Metrics** (`metrics.py`) — computes total return, annualized return, Sharpe ratio, max drawdown, win rate.
-6. **Output** (`main.py`) — saves CSVs to `results/`, plots the equity curve.
+An automated daily trading bot that fetches market data, generates signals, manages risk, and executes trades. Supports paper trading out of the box with an Alpaca stub for live trading.
+
+### Structure
+
+```
+live_trader/
+├── config.yaml              # Universe, strategy, and risk settings
+├── main.py                  # CLI entry point
+├── runner.py                # Full daily cycle orchestrator
+├── strategies/              # MA crossover, RSI mean-reversion, momentum
+├── risk.py                  # Position sizing, stop-loss, drawdown halt
+├── portfolio.py             # Persistent JSON-backed portfolio state
+├── execution/
+│   ├── paper_broker.py      # Simulated execution
+│   └── alpaca_broker.py     # Alpaca live trading stub
+├── data.py                  # yfinance + ccxt market data fetcher
+├── reporter.py              # Daily console + JSON report generator
+├── state/portfolio.json     # Auto-created: live portfolio state
+└── reports/                 # Auto-created: daily JSON reports
+```
+
+### Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r live_trader/requirements.txt
+```
+
+### Configure
+
+Edit `live_trader/config.yaml` to set your universe, strategy, and risk limits:
+
+```yaml
+trading:
+  mode: paper            # paper | live
+
+universe:
+  stocks: [AAPL, MSFT, GOOGL, AMZN, NVDA, SPY, QQQ]
+  crypto: [BTC/USDT, ETH/USDT, SOL/USDT]
+
+strategy:
+  active: rsi_mean_reversion   # ma_crossover | rsi_mean_reversion | momentum
+
+risk:
+  starting_capital: 10000.0
+  max_position_pct: 0.20
+  max_drawdown_pct: 0.15
+  stop_loss_pct: 0.05
+  take_profit_pct: 0.15
+```
+
+### Run
+
+```bash
+# Single trading cycle now
+python -m live_trader.main
+
+# Dry run — signals only, no order execution
+python -m live_trader.main --dry-run
+
+# Scheduled — runs daily at the time set in config.yaml (21:00 UTC default)
+python -m live_trader.main --schedule
+
+# Print current portfolio status
+python -m live_trader.main --status
+
+# Reset paper portfolio to starting capital
+python -m live_trader.main --reset
+```
+
+### Strategies
+
+| Name | Description |
+|------|-------------|
+| `ma_crossover` | Buy when short MA crosses above long MA |
+| `rsi_mean_reversion` | Buy oversold (RSI < 30), sell overbought (RSI > 70) |
+| `momentum` | Buy top-N symbols by recent price momentum |
+
+### Risk Controls
+
+- Max position size per symbol (default 20% of portfolio)
+- Max open positions at once (default 5)
+- Stop-loss at -5% per position
+- Take-profit at +15% per position
+- Trading halts automatically if portfolio drawdown exceeds 15%
 
 ---
 
-## Extending the Engine
+## Dashboard
 
-| Task | Where to look |
-|------|---------------|
-| Add a new strategy | Create `strategies/my_strategy.py` with a `generate_signals(df)` function; import it in `main.py` |
-| Add a new metric | Add a function to `metrics.py` |
-| Add short-selling | Add a `short()` method to `Portfolio` |
-| Fetch live data | `import yfinance as yf; df = yf.download("AAPL", start="2020-01-01")` then pass to `run_backtest` |
+A Next.js web UI that reads the live trader's portfolio state and daily reports, showing your investment progress in real time.
+
+### Structure
+
+```
+dashboard/
+├── src/app/
+│   ├── page.tsx              # Main dashboard UI
+│   ├── layout.tsx
+│   ├── globals.css
+│   └── api/
+│       ├── portfolio/route.ts   # Reads live_trader/state/portfolio.json
+│       └── reports/route.ts     # Reads live_trader/reports/*.json
+├── package.json
+├── tailwind.config.ts
+└── next.config.ts
+```
+
+### Setup & Run
+
+```bash
+cd dashboard
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`.
+
+### Features
+
+| Panel | Content |
+|-------|---------|
+| KPI row | Total equity, cash %, total return, drawdown, open positions, trade count |
+| Equity chart | Area chart of portfolio equity over time |
+| Open positions | Symbol, shares, avg cost, current price, P&L % and dollar |
+| Recent trades | Last 10 trades with buy/sell badge, price, and reason |
+| Today's decisions | What the risk manager decided to act on this run |
+| Strategy signals | Signal strength bars per symbol from the active strategy |
+
+Auto-refreshes every 30 seconds. Shows live/stale/no-data status based on last run date.
 
 ---
 
 ## Requirements
 
 - Python 3.11+
-- pandas
-- numpy
-- matplotlib
-- yfinance *(optional — only needed for live data downloads)*
+- Node.js 18+
