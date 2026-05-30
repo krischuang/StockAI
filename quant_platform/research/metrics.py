@@ -189,7 +189,7 @@ def validate_strategy(metrics: Metrics, cfg: dict) -> tuple[bool, list[str]]:
 
     checks = [
         (metrics.sharpe < cfg.get("min_sharpe", 0.5),
-         f"Sharpe {metrics.sharpe:.2f} below min {cfg['min_sharpe']}"),
+         f"Sharpe {metrics.sharpe:.2f} below min {cfg.get('min_sharpe', 0.5)}"),
         (metrics.max_drawdown < -cfg.get("max_drawdown", 0.30),
          f"Max drawdown {metrics.max_drawdown*100:.1f}% exceeds limit"),
         (metrics.total_trades < cfg.get("min_trades", 30),

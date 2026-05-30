@@ -54,9 +54,28 @@ portfolio:
   rebalance_frequency: monthly   # daily | weekly | monthly
   rebalance_threshold: 0.05      # rebalance only if drift > 5%
 
+governance:
+  paper_min_days: 21
+  default_allocation_pct: 0.05      # 5% for initial live deployment
+  max_live_strategies: 10
+  auto_pause_enabled: true
+  auto_pause_drawdown_pct: 0.15
+  auto_pause_min_sharpe: 0.50
+  auto_pause_consecutive_losses: 10
+
 risk:
   starting_capital: 100000.0
   max_portfolio_drawdown: 0.15
+  loss_limits:
+    daily_warn:    -0.010
+    daily_reduce:  -0.020
+    daily_halt:    -0.030
+    weekly_warn:   -0.020
+    weekly_reduce: -0.040
+    weekly_halt:   -0.060
+    monthly_warn:  -0.040
+    monthly_reduce: -0.080
+    monthly_halt:  -0.120
   var_confidence: 0.95
   var_lookback_days: 252
   max_leverage: 1.0              # long-only = 1.0
