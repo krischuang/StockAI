@@ -16,6 +16,7 @@ def init(path: str | Path) -> None:
     _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
         _create_schema(conn)
+        _upgrade_schema(conn)
 
 
 @contextmanager
@@ -327,6 +328,348 @@ def save_trade(symbol: str, side: str, quantity: float, price: float,
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _upgrade_schema(conn: sqlite3.Connection) -> None:
+    """Additive migrations — safe to run on every startup."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS strategy_lifecycle (
+            strategy_id      TEXT PRIMARY KEY,
+            status           TEXT NOT NULL DEFAULT 'research',
+            approval_state   TEXT NOT NULL DEFAULT 'pending',
+            allocation_pct   REAL NOT NULL DEFAULT 0.0,
+            risk_budget_daily REAL NOT NULL DEFAULT 0.0,
+            max_drawdown_pct REAL NOT NULL DEFAULT 0.15,
+            min_sharpe       REAL NOT NULL DEFAULT 0.50,
+            max_consecutive_losses INTEGER NOT NULL DEFAULT 10,
+            paper_start_date TEXT,
+            paper_end_date   TEXT,
+            live_start_date  TEXT,
+            paused_at        TEXT,
+            paused_reason    TEXT,
+            retired_at       TEXT,
+            notes            TEXT,
+            created_at       TEXT NOT NULL,
+            updated_at       TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS strategy_daily_pnl (
+            strategy_id TEXT NOT NULL,
+            date        TEXT NOT NULL,
+            pnl         REAL NOT NULL,
+            pnl_pct     REAL NOT NULL,
+            nav         REAL NOT NULL,
+            num_trades  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (strategy_id, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS loss_limit_events (
+            id          TEXT PRIMARY KEY,
+            triggered_at TEXT NOT NULL,
+            limit_type  TEXT NOT NULL,
+            limit_pct   REAL NOT NULL,
+            actual_pct  REAL NOT NULL,
+            action      TEXT NOT NULL,
+            resolved    INTEGER NOT NULL DEFAULT 0,
+            resolved_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS kill_switch_log (
+            id           TEXT PRIMARY KEY,
+            switch_type  TEXT NOT NULL,
+            strategy_id  TEXT,
+            action       TEXT NOT NULL,
+            reason       TEXT,
+            activated_by TEXT NOT NULL DEFAULT 'system',
+            activated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_runs (
+            id                  TEXT PRIMARY KEY,
+            strategy_id         TEXT NOT NULL,
+            start_date          TEXT NOT NULL,
+            end_date            TEXT,
+            starting_capital    REAL NOT NULL,
+            ending_capital      REAL,
+            metrics             TEXT,
+            status              TEXT NOT NULL DEFAULT 'running',
+            promotion_decision  TEXT,
+            rejection_reason    TEXT,
+            created_at          TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS attribution_reports (
+            id                   TEXT PRIMARY KEY,
+            period_start         TEXT NOT NULL,
+            period_end           TEXT NOT NULL,
+            period_type          TEXT NOT NULL,
+            strategy_attribution TEXT NOT NULL,
+            sector_attribution   TEXT NOT NULL,
+            asset_attribution    TEXT NOT NULL,
+            total_pnl            REAL NOT NULL,
+            total_return_pct     REAL NOT NULL,
+            created_at           TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ml_model_versions (
+            id                 TEXT PRIMARY KEY,
+            model_name         TEXT NOT NULL,
+            version            INTEGER NOT NULL,
+            train_start        TEXT NOT NULL,
+            train_end          TEXT NOT NULL,
+            val_auc            REAL,
+            feature_importance TEXT,
+            status             TEXT NOT NULL DEFAULT 'active',
+            drift_score        REAL,
+            last_drift_check   TEXT,
+            created_at         TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alpha_validation_reports (
+            id              TEXT PRIMARY KEY,
+            strategy_id     TEXT NOT NULL,
+            validated_at    TEXT NOT NULL,
+            p_value         REAL,
+            sharpe_ci_low   REAL,
+            sharpe_ci_high  REAL,
+            information_ratio REAL,
+            rolling_sharpe_trend REAL,
+            regime_bull_sharpe REAL,
+            regime_bear_sharpe REAL,
+            cusum_alert     INTEGER NOT NULL DEFAULT 0,
+            recommendation  TEXT NOT NULL,
+            report_json     TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_status ON strategy_lifecycle(status);
+        CREATE INDEX IF NOT EXISTS idx_daily_pnl_date  ON strategy_daily_pnl(date);
+        CREATE INDEX IF NOT EXISTS idx_paper_runs      ON paper_trading_runs(strategy_id, status);
+    """)
+
+
+# ── Strategy lifecycle ────────────────────────────────────────────────────────
+
+def upsert_lifecycle(strategy_id: str, **fields) -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT strategy_id FROM strategy_lifecycle WHERE strategy_id=?", (strategy_id,)
+        ).fetchone()
+        if existing:
+            set_clause = ", ".join(f"{k}=?" for k in fields)
+            vals = list(fields.values()) + [now, strategy_id]
+            conn.execute(
+                f"UPDATE strategy_lifecycle SET {set_clause}, updated_at=? WHERE strategy_id=?", vals
+            )
+        else:
+            fields.setdefault("status", "research")
+            fields.setdefault("approval_state", "pending")
+            fields.setdefault("allocation_pct", 0.0)
+            fields.setdefault("risk_budget_daily", 0.0)
+            fields.setdefault("max_drawdown_pct", 0.15)
+            fields.setdefault("min_sharpe", 0.50)
+            fields.setdefault("max_consecutive_losses", 10)
+            cols = ["strategy_id"] + list(fields.keys()) + ["created_at", "updated_at"]
+            vals = [strategy_id] + list(fields.values()) + [now, now]
+            placeholders = ", ".join("?" * len(cols))
+            conn.execute(
+                f"INSERT INTO strategy_lifecycle ({', '.join(cols)}) VALUES ({placeholders})", vals
+            )
+
+
+def get_lifecycle(strategy_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_lifecycle WHERE strategy_id=?", (strategy_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_all_lifecycles(status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM strategy_lifecycle WHERE status=?", (status,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM strategy_lifecycle").fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_strategy_pnl(strategy_id: str, date: str, pnl: float, pnl_pct: float,
+                       nav: float, num_trades: int = 0) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO strategy_daily_pnl
+               (strategy_id, date, pnl, pnl_pct, nav, num_trades)
+               VALUES(?,?,?,?,?,?)""",
+            (strategy_id, date, pnl, pnl_pct, nav, num_trades),
+        )
+
+
+def get_strategy_pnl(strategy_id: str, days: int = 90) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM strategy_daily_pnl WHERE strategy_id=? ORDER BY date DESC LIMIT ?",
+            (strategy_id, days),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Kill switch ───────────────────────────────────────────────────────────────
+
+def log_kill_switch(switch_type: str, action: str, reason: str = "",
+                     strategy_id: str | None = None, activated_by: str = "system") -> str:
+    kid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO kill_switch_log(id,switch_type,strategy_id,action,reason,activated_by,activated_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (kid, switch_type, strategy_id, action, reason, activated_by,
+             datetime.utcnow().isoformat()),
+        )
+    return kid
+
+
+def get_active_kill_switches() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT switch_type, strategy_id, MAX(activated_at) as activated_at, action
+               FROM kill_switch_log
+               GROUP BY switch_type, strategy_id
+               HAVING action = 'activate'"""
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Loss limit events ─────────────────────────────────────────────────────────
+
+def save_loss_limit_event(limit_type: str, limit_pct: float, actual_pct: float,
+                           action: str) -> str:
+    eid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO loss_limit_events(id,triggered_at,limit_type,limit_pct,actual_pct,action)
+               VALUES(?,?,?,?,?,?)""",
+            (eid, datetime.utcnow().isoformat(), limit_type, limit_pct, actual_pct, action),
+        )
+    return eid
+
+
+# ── Paper trading runs ────────────────────────────────────────────────────────
+
+def create_paper_run(strategy_id: str, starting_capital: float) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO paper_trading_runs
+               (id,strategy_id,start_date,starting_capital,status,created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (rid, strategy_id, datetime.utcnow().date().isoformat(),
+             starting_capital, "running", datetime.utcnow().isoformat()),
+        )
+    return rid
+
+
+def complete_paper_run(run_id: str, ending_capital: float, metrics: dict,
+                        decision: str, rejection_reason: str = "") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE paper_trading_runs
+               SET end_date=?, ending_capital=?, metrics=?, status='completed',
+                   promotion_decision=?, rejection_reason=?
+               WHERE id=?""",
+            (datetime.utcnow().date().isoformat(), ending_capital,
+             json.dumps(metrics), decision, rejection_reason, run_id),
+        )
+
+
+# ── Attribution reports ───────────────────────────────────────────────────────
+
+def save_attribution_report(period_start: str, period_end: str, period_type: str,
+                              strategy_attr: dict, sector_attr: dict, asset_attr: dict,
+                              total_pnl: float, total_return_pct: float) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO attribution_reports
+               (id,period_start,period_end,period_type,strategy_attribution,
+                sector_attribution,asset_attribution,total_pnl,total_return_pct,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (rid, period_start, period_end, period_type,
+             json.dumps(strategy_attr), json.dumps(sector_attr), json.dumps(asset_attr),
+             total_pnl, total_return_pct, datetime.utcnow().isoformat()),
+        )
+    return rid
+
+
+def get_attribution_reports(period_type: str = "monthly", limit: int = 12) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM attribution_reports WHERE period_type=? ORDER BY period_end DESC LIMIT ?",
+            (period_type, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── ML model versions ─────────────────────────────────────────────────────────
+
+def save_model_version(model_name: str, version: int, train_start: str, train_end: str,
+                        val_auc: float, feature_importance: dict) -> str:
+    mid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE ml_model_versions SET status='retired' WHERE model_name=? AND status='active'",
+            (model_name,),
+        )
+        conn.execute(
+            """INSERT INTO ml_model_versions
+               (id,model_name,version,train_start,train_end,val_auc,feature_importance,status,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (mid, model_name, version, train_start, train_end, val_auc,
+             json.dumps(feature_importance), "active", datetime.utcnow().isoformat()),
+        )
+    return mid
+
+
+def update_model_drift(model_id: str, drift_score: float) -> None:
+    with _connect() as conn:
+        status = "degraded" if drift_score > 0.25 else "active"
+        conn.execute(
+            "UPDATE ml_model_versions SET drift_score=?, last_drift_check=?, status=? WHERE id=?",
+            (drift_score, datetime.utcnow().isoformat(), status, model_id),
+        )
+
+
+def get_active_model(model_name: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ml_model_versions WHERE model_name=? AND status='active'",
+            (model_name,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+# ── Alpha validation reports ──────────────────────────────────────────────────
+
+def save_alpha_report(strategy_id: str, p_value: float, sharpe_ci: tuple,
+                       ir: float, rolling_trend: float, regime_bull: float,
+                       regime_bear: float, cusum_alert: bool,
+                       recommendation: str, full_report: dict) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO alpha_validation_reports
+               (id,strategy_id,validated_at,p_value,sharpe_ci_low,sharpe_ci_high,
+                information_ratio,rolling_sharpe_trend,regime_bull_sharpe,regime_bear_sharpe,
+                cusum_alert,recommendation,report_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (rid, strategy_id, datetime.utcnow().isoformat(),
+             p_value, sharpe_ci[0], sharpe_ci[1],
+             ir, rolling_trend, regime_bull, regime_bear,
+             int(cusum_alert), recommendation, json.dumps(full_report)),
+        )
+    return rid
+
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
