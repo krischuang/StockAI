@@ -1,0 +1,112 @@
+platform:
+  database: "quant_platform/state/platform.db"
+  environment: development       # development | production
+  log_level: INFO
+
+data:
+  cache_dir: "quant_platform/state/data_cache"
+  default_lookback_days: 756     # 3 years of daily bars
+  stock_provider: yfinance
+  crypto_exchange: binance
+
+research:
+  walk_forward:
+    n_windows: 5
+    is_pct: 0.70                 # 70% in-sample per window
+    anchored: false              # false = rolling, true = expanding IS
+  monte_carlo:
+    n_simulations: 10000
+    confidence_levels: [0.05, 0.25, 0.50, 0.75, 0.95]
+  optimizer:
+    n_trials: 100
+    timeout_seconds: 300
+    sampler: tpe                 # tpe | random | grid
+  validation:
+    min_sharpe: 0.50
+    max_drawdown: 0.30
+    min_trades: 30
+    min_oos_to_is_sharpe: 0.50  # reject if OOS Sharpe < 50% of IS Sharpe
+    min_profit_factor: 1.20
+
+factors:
+  universe:
+    stocks: [AAPL, MSFT, GOOGL, AMZN, NVDA, META, TSLA, BRK-B, JPM, JNJ,
+             V, UNH, XOM, PG, MA, HD, CVX, MRK, ABBV, PEP,
+             COST, AVGO, WMT, BAC, KO, PFE, TMO, CSCO, ACN, MCD,
+             DIS, ADBE, CRM, NKE, NFLX, LIN, TXN, QCOM, HON, UPS,
+             AMGN, IBM, CAT, GS, BA, MMM, SPGI, BLK, AXP, INTU]
+    crypto: []
+  weights:
+    momentum: 0.25
+    value: 0.20
+    quality: 0.25
+    low_vol: 0.15
+    growth: 0.15
+  top_n: 20                      # invest in top-N ranked symbols
+  rerank_frequency: monthly      # daily | weekly | monthly
+
+portfolio:
+  method: risk_parity            # equal_weight | risk_parity | volatility_target | kelly | mvo
+  target_volatility: 0.10        # annualized vol target (volatility_target method)
+  kelly_fraction: 0.25           # fractional Kelly multiplier
+  max_position_pct: 0.20
+  min_position_pct: 0.02
+  rebalance_frequency: monthly   # daily | weekly | monthly
+  rebalance_threshold: 0.05      # rebalance only if drift > 5%
+
+risk:
+  starting_capital: 100000.0
+  max_portfolio_drawdown: 0.15
+  var_confidence: 0.95
+  var_lookback_days: 252
+  max_leverage: 1.0              # long-only = 1.0
+  max_sector_concentration: 0.40
+  stress_scenarios:
+    - name: "2008 Financial Crisis"
+      equity_shock: -0.50
+      vol_multiplier: 3.0
+    - name: "2020 COVID Crash"
+      equity_shock: -0.35
+      vol_multiplier: 2.5
+    - name: "2022 Rate Shock"
+      equity_shock: -0.25
+      vol_multiplier: 1.8
+    - name: "Dot-com Bust"
+      equity_shock: -0.45
+      vol_multiplier: 2.0
+
+ml:
+  feature_lookback: 60
+  label_forward_days: 5
+  train_window_days: 504         # 2 years
+  retrain_frequency: monthly
+  min_train_samples: 252
+  models: [xgboost, lightgbm, random_forest]
+  ensemble_method: mean          # mean | vote | stack
+  prediction_threshold: 0.55    # min predicted prob to act
+
+ai:
+  model: claude-opus-4-8
+  max_hypotheses_per_session: 5
+  auto_backtest: true
+  deploy_sharpe_threshold: 0.70
+  max_prompt_retries: 3
+
+execution:
+  broker: paper                  # paper | alpaca | ibkr | binance
+  commission_rate: 0.001
+  slippage_pct: 0.001
+  max_position_pct: 0.20
+  min_order_value: 100
+  alpaca:
+    api_key: ""
+    api_secret: ""
+    base_url: "https://paper-api.alpaca.markets"
+  ibkr:
+    host: "127.0.0.1"
+    port: 7497
+    client_id: 1
+  binance:
+    api_key: ""
+    api_secret: ""
+    testnet: true
