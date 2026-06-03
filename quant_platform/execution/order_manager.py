@@ -9,7 +9,7 @@ reconciles positions with the broker after fills.
 """
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 
 from .brokers.base import BaseBroker, Order, OrderSide, OrderStatus, OrderType

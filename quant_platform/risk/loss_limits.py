@@ -23,7 +23,6 @@ All events are persisted to the database for audit.
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
 from enum import Enum
 
 import pandas as pd
@@ -34,16 +33,16 @@ logger = logging.getLogger(__name__)
 
 
 class LimitWindow(str, Enum):
-    DAILY   = "daily"
-    WEEKLY  = "weekly"
+    DAILY = "daily"
+    WEEKLY = "weekly"
     MONTHLY = "monthly"
 
 
 class LimitAction(str, Enum):
-    NONE    = "none"
-    WARN    = "warn"
-    REDUCE  = "reduce"
-    HALT    = "halt"
+    NONE = "none"
+    WARN = "warn"
+    REDUCE = "reduce"
+    HALT = "halt"
 
 
 @dataclass
@@ -194,13 +193,13 @@ def _action_scale(action: LimitAction) -> float:
 
 
 _DEFAULTS: dict = {
-    "daily_warn":    -0.010,   # -1.0% triggers warning
-    "daily_reduce":  -0.020,   # -2.0% reduces allocation 50%
-    "daily_halt":    -0.030,   # -3.0% halts trading for the day
-    "weekly_warn":   -0.020,
+    "daily_warn": -0.010,   # -1.0% triggers warning
+    "daily_reduce": -0.020,   # -2.0% reduces allocation 50%
+    "daily_halt": -0.030,   # -3.0% halts trading for the day
+    "weekly_warn": -0.020,
     "weekly_reduce": -0.040,
-    "weekly_halt":   -0.060,
-    "monthly_warn":  -0.040,
+    "weekly_halt": -0.060,
+    "monthly_warn": -0.040,
     "monthly_reduce": -0.080,
-    "monthly_halt":  -0.120,   # -12% monthly → full suspension
+    "monthly_halt": -0.120,   # -12% monthly → full suspension
 }

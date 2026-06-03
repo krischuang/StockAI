@@ -33,7 +33,6 @@ Criteria per stage
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
 
 import pandas as pd
 
@@ -95,14 +94,14 @@ class ResearchPipeline:
         oos_sharpe = oos_metrics.get("sharpe", 0.0)
         ok = oos_sharpe >= min_sharpe
         criteria.append(("OOS Sharpe ≥ {:.2f}".format(min_sharpe), ok,
-                          f"actual={oos_sharpe:.3f}"))
+                         f"actual={oos_sharpe:.3f}"))
 
         # ── Criterion 2: Drawdown ─────────────────────────────────────────────
         max_dd_limit = self.validation_cfg.get("max_drawdown", 0.20)
         oos_dd = abs(oos_metrics.get("max_drawdown", -1.0))
         ok = oos_dd <= max_dd_limit
         criteria.append(("OOS max drawdown ≤ {:.0f}%".format(max_dd_limit * 100), ok,
-                          f"actual={oos_dd*100:.1f}%"))
+                         f"actual={oos_dd*100:.1f}%"))
 
         # ── Criterion 3: Minimum trades ───────────────────────────────────────
         min_trades = self.validation_cfg.get("min_trades", 50)
@@ -115,7 +114,7 @@ class ResearchPipeline:
         min_deg = self.validation_cfg.get("min_oos_to_is_sharpe", 0.50)
         ok = degradation >= min_deg
         criteria.append(("IS/OOS degradation ≥ {:.2f}".format(min_deg), ok,
-                          f"actual={degradation:.2f}"))
+                         f"actual={degradation:.2f}"))
 
         # ── Criterion 5: WFO validation ───────────────────────────────────────
         wfo_passes = wfo_result.get("passes_validation", False)
@@ -164,7 +163,7 @@ class ResearchPipeline:
         # Return positive
         ok = metrics.total_return > 0
         criteria.append(("Positive paper return", ok,
-                          f"actual={metrics.total_return*100:.1f}%"))
+                         f"actual={metrics.total_return*100:.1f}%"))
 
         # Sharpe ≥ 0.4
         ok = metrics.sharpe >= 0.40

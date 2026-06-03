@@ -8,8 +8,6 @@ signal confidence as an additional scaling factor.
 
 from dataclasses import dataclass
 
-import numpy as np
-
 from .brokers.base import Account
 
 

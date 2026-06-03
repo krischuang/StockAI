@@ -4,7 +4,6 @@ These replicate the logic from live_trader/strategies/ but conform
 to the new BaseStrategy contract with parameter spaces for optimisation.
 """
 
-import numpy as np
 import pandas as pd
 
 from .base import BaseStrategy, ParameterSpace, Signal

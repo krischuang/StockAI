@@ -18,7 +18,7 @@ Trading Halt
 """
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -102,8 +102,8 @@ class RiskEngine:
     def generate_report(
         self,
         positions: dict[str, float],        # symbol → market value
-        price_history: dict[str, pd.Series], # symbol → daily close series
-        portfolio_equity_history: pd.Series, # daily portfolio NAV
+        price_history: dict[str, pd.Series],  # symbol → daily close series
+        portfolio_equity_history: pd.Series,  # daily portfolio NAV
     ) -> RiskReport:
         nav = sum(positions.values())
         weights = {sym: v / nav for sym, v in positions.items()} if nav > 0 else {}
@@ -188,7 +188,7 @@ class RiskEngine:
     # ── VaR ───────────────────────────────────────────────────────────────────
 
     def _historical_var(self, portfolio_returns: pd.Series,
-                         nav: float, confidence: float) -> VaRResult:
+                        nav: float, confidence: float) -> VaRResult:
         if len(portfolio_returns) < 20:
             return VaRResult(confidence, 0, 0, 0, 0, 0, "historical")
 
@@ -209,7 +209,7 @@ class RiskEngine:
     # ── Stress tests ──────────────────────────────────────────────────────────
 
     def _stress_test(self, scenario: dict, weights: dict[str, float],
-                      nav: float) -> StressResult:
+                     nav: float) -> StressResult:
         equity_shock = scenario.get("equity_shock", -0.30)
         # All equity positions receive the same shock (simplified)
         pos_pnls = {sym: w * equity_shock * nav for sym, w in weights.items()}
@@ -234,7 +234,7 @@ class RiskEngine:
 
     @staticmethod
     def _portfolio_returns(weights: dict[str, float],
-                            returns: pd.DataFrame) -> pd.Series:
+                           returns: pd.DataFrame) -> pd.Series:
         w_arr = np.array([weights.get(c, 0.0) for c in returns.columns])
         return returns.fillna(0.0).dot(w_arr)
 
@@ -242,7 +242,7 @@ class RiskEngine:
 # ── Utilities ─────────────────────────────────────────────────────────────────
 
 def _build_returns(price_history: dict[str, pd.Series],
-                    symbols: list[str], lookback: int) -> pd.DataFrame:
+                   symbols: list[str], lookback: int) -> pd.DataFrame:
     frames = {}
     for sym in symbols:
         if sym in price_history and len(price_history[sym]) > 1:

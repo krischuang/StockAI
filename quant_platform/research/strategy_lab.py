@@ -18,7 +18,6 @@ import yfinance as yf
 from ..core import database
 from ..strategies.base import BaseStrategy
 from .backtester import Backtester, BacktestResult
-from .metrics import Metrics
 from .monte_carlo import MonteCarloEngine, MonteCarloResult
 from .optimizer import ParameterOptimizer
 from .walk_forward import WalkForwardEngine, WFOResult

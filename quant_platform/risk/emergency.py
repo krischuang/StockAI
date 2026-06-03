@@ -32,13 +32,12 @@ Usage
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ..core import database
 
 if TYPE_CHECKING:
-    from ..execution.brokers.base import BaseBroker, Order
+    from ..execution.brokers.base import BaseBroker
 
 logger = logging.getLogger(__name__)
 
@@ -113,14 +112,14 @@ class EmergencyController:
         with self._lock:
             self._strategy_kills.add(strategy_id)
         database.log_kill_switch("strategy", "activate", strategy_id=strategy_id,
-                                  reason=reason, activated_by=by)
+                                 reason=reason, activated_by=by)
         logger.error("STRATEGY KILL — %s — %s (by %s)", strategy_id, reason, by)
 
     def unkill_strategy(self, strategy_id: str, by: str = "operator") -> None:
         with self._lock:
             self._strategy_kills.discard(strategy_id)
         database.log_kill_switch("strategy", "deactivate", strategy_id=strategy_id,
-                                  reason="Reinstated", activated_by=by)
+                                 reason="Reinstated", activated_by=by)
         logger.info("Strategy %s reinstated (by %s)", strategy_id, by)
 
     # ── Pause mode ────────────────────────────────────────────────────────────

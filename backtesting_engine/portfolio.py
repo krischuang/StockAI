@@ -3,7 +3,7 @@ portfolio.py
 Tracks cash, positions, and trade history throughout the backtest.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List
 
 

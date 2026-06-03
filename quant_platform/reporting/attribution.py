@@ -20,7 +20,7 @@ All reports are persisted in the attribution_reports table.
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -162,7 +162,7 @@ class AttributionEngine:
     # ── Main entry points ─────────────────────────────────────────────────────
 
     def generate_monthly(self, year: int, month: int,
-                          nav_history: list[dict] | None = None) -> AttributionReport | None:
+                         nav_history: list[dict] | None = None) -> AttributionReport | None:
         start = date(year, month, 1)
         if month == 12:
             end = date(year + 1, 1, 1) - timedelta(days=1)
@@ -178,8 +178,8 @@ class AttributionEngine:
         return self.generate_monthly(today.year, today.month, nav_history)
 
     def generate_for_period(self, start: str, end: str,
-                             period_type: str = "custom",
-                             nav_history: list[dict] | None = None) -> AttributionReport | None:
+                            period_type: str = "custom",
+                            nav_history: list[dict] | None = None) -> AttributionReport | None:
         return self._generate(start, end, period_type, nav_history)
 
     def get_reports(self, period_type: str = "monthly", limit: int = 12) -> list[dict]:
@@ -188,7 +188,7 @@ class AttributionEngine:
     # ── Core computation ──────────────────────────────────────────────────────
 
     def _generate(self, start: str, end: str, period_type: str,
-                   nav_history: list[dict] | None) -> AttributionReport | None:
+                  nav_history: list[dict] | None) -> AttributionReport | None:
         trades = self._fetch_trades(start, end)
         if not trades:
             logger.warning("No trades found for %s → %s", start, end)
@@ -201,12 +201,12 @@ class AttributionEngine:
         total_return = (ending_nav - starting_nav) / starting_nav if starting_nav > 0 else 0.0
 
         strategy_attr = self._by_strategy(trades, total_pnl)
-        asset_attr    = self._by_asset(trades, total_pnl)
-        sector_attr   = self._by_sector(asset_attr, total_pnl)
+        asset_attr = self._by_asset(trades, total_pnl)
+        sector_attr = self._by_sector(asset_attr, total_pnl)
 
         sorted_assets = sorted(asset_attr, key=lambda a: a.total_pnl)
         top_winners = [a for a in sorted_assets if a.total_pnl > 0][-5:][::-1]
-        top_losers  = [a for a in sorted_assets if a.total_pnl < 0][:5]
+        top_losers = [a for a in sorted_assets if a.total_pnl < 0][:5]
 
         report = AttributionReport(
             period_start=start,
@@ -225,8 +225,8 @@ class AttributionEngine:
 
         # Persist
         strategy_dict = {s.strategy_id: s.total_pnl for s in strategy_attr}
-        sector_dict   = {s.sector: s.total_pnl for s in sector_attr}
-        asset_dict    = {a.symbol: a.total_pnl for a in asset_attr}
+        sector_dict = {s.sector: s.total_pnl for s in sector_attr}
+        asset_dict = {a.symbol: a.total_pnl for a in asset_attr}
         database.save_attribution_report(
             period_start=start, period_end=end, period_type=period_type,
             strategy_attr=strategy_dict, sector_attr=sector_dict, asset_attr=asset_dict,
@@ -280,7 +280,7 @@ class AttributionEngine:
         return result
 
     def _by_sector(self, asset_attr: list[AssetAttribution],
-                    total_pnl: float) -> list[SectorAttribution]:
+                   total_pnl: float) -> list[SectorAttribution]:
         sectors: dict[str, dict] = {}
         for a in asset_attr:
             sector = self.sector_map.get(a.symbol, "Other")
@@ -324,13 +324,13 @@ class AttributionEngine:
             return [dict(r) for r in rows]
 
     def _fetch_nav(self, start: str, end: str,
-                    nav_history: list[dict] | None) -> tuple[float, float]:
+                   nav_history: list[dict] | None) -> tuple[float, float]:
         if nav_history:
             df = pd.DataFrame(nav_history).sort_values("date")
             start_rows = df[df["date"] <= start]
-            end_rows   = df[df["date"] <= end]
+            end_rows = df[df["date"] <= end]
             s_nav = float(start_rows["nav"].iloc[-1]) if not start_rows.empty else 0.0
-            e_nav = float(end_rows["nav"].iloc[-1])   if not end_rows.empty   else 0.0
+            e_nav = float(end_rows["nav"].iloc[-1]) if not end_rows.empty else 0.0
             return s_nav, e_nav
         # Try database
         history = database.get_portfolio_history(limit=500)
@@ -338,7 +338,7 @@ class AttributionEngine:
             return 0.0, 0.0
         df = pd.DataFrame(history).sort_values("date")
         start_rows = df[df["date"] <= start]
-        end_rows   = df[df["date"] <= end]
+        end_rows = df[df["date"] <= end]
         s_nav = float(start_rows["nav"].iloc[-1]) if not start_rows.empty else 0.0
-        e_nav = float(end_rows["nav"].iloc[-1])   if not end_rows.empty   else 0.0
+        e_nav = float(end_rows["nav"].iloc[-1]) if not end_rows.empty else 0.0
         return s_nav, e_nav

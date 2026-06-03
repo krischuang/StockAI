@@ -32,8 +32,8 @@ Auto-pause triggers (checked daily)
 """
 
 import logging
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 import numpy as np
@@ -45,14 +45,15 @@ logger = logging.getLogger(__name__)
 
 # ── State machine ─────────────────────────────────────────────────────────────
 
+
 class StrategyStatus(str, Enum):
-    RESEARCH    = "research"
+    RESEARCH = "research"
     BACKTESTING = "backtesting"
-    PAPER       = "paper"
-    APPROVED    = "approved"
-    LIVE        = "live"
-    PAUSED      = "paused"
-    RETIRED     = "retired"
+    PAPER = "paper"
+    APPROVED = "approved"
+    LIVE = "live"
+    PAUSED = "paused"
+    RETIRED = "retired"
 
 
 _VALID_TRANSITIONS: dict[StrategyStatus, set[StrategyStatus]] = {
@@ -166,13 +167,13 @@ class StrategyGovernor:
         return self.transition(strategy_id, StrategyStatus.BACKTESTING, by="researcher")
 
     def promote_after_backtest(self, strategy_id: str, passed: bool,
-                                notes: str = "") -> GovernanceState:
+                               notes: str = "") -> GovernanceState:
         target = StrategyStatus.PAPER if passed else StrategyStatus.RESEARCH
         reason = "Passed backtest validation" if passed else f"Failed: {notes}"
         return self.transition(strategy_id, target, reason=reason)
 
     def promote_after_paper(self, strategy_id: str, passed: bool,
-                             notes: str = "") -> GovernanceState:
+                            notes: str = "") -> GovernanceState:
         target = StrategyStatus.APPROVED if passed else StrategyStatus.RESEARCH
         reason = "Passed paper trading evaluation" if passed else f"Failed: {notes}"
         return self.transition(strategy_id, target, reason=reason)
@@ -214,7 +215,7 @@ class StrategyGovernor:
         return events
 
     def _check_strategy(self, strategy_id: str, lifecycle: dict,
-                         portfolio_nav: float) -> list[PauseEvent]:
+                        portfolio_nav: float) -> list[PauseEvent]:
         events: list[PauseEvent] = []
         pnl_history = database.get_strategy_pnl(strategy_id, days=90)
 
@@ -234,7 +235,7 @@ class StrategyGovernor:
         if drawdown <= -max_drawdown_limit:
             reason = f"Drawdown {drawdown*100:.1f}% exceeds limit {max_drawdown_limit*100:.0f}%"
             events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
-                                      metric_value=drawdown, threshold=-max_drawdown_limit))
+                                     metric_value=drawdown, threshold=-max_drawdown_limit))
             self.pause(strategy_id, reason=reason)
             return events  # short-circuit further checks
 
@@ -247,7 +248,7 @@ class StrategyGovernor:
             if rolling_sharpe < min_sharpe_limit and rolling_sharpe < 0:
                 reason = f"30-day Sharpe {rolling_sharpe:.2f} < {min_sharpe_limit}"
                 events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
-                                          metric_value=rolling_sharpe, threshold=min_sharpe_limit))
+                                         metric_value=rolling_sharpe, threshold=min_sharpe_limit))
                 self.pause(strategy_id, reason=reason)
                 return events
 
@@ -257,7 +258,7 @@ class StrategyGovernor:
         if consec >= max_consec:
             reason = f"{consec} consecutive losing trades/days exceeds limit {max_consec}"
             events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
-                                      metric_value=float(consec), threshold=float(max_consec)))
+                                     metric_value=float(consec), threshold=float(max_consec)))
             self.pause(strategy_id, reason=reason)
 
         return events

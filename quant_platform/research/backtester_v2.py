@@ -28,15 +28,14 @@ Bid/Ask Spread Model
 """
 
 import logging
-import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
 from ..strategies.base import BaseStrategy, Signal
 from .backtester import BacktestResult, _trim
-from .metrics import Metrics, compute_metrics, validate_strategy
+from .metrics import compute_metrics, validate_strategy
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +46,7 @@ TRADING_DAYS = 252
 
 @dataclass
 class ExecutionConfig:
-    commission_rate: float   = 0.001      # fraction of trade value
+    commission_rate: float = 0.001      # fraction of trade value
     base_slippage_pct: float = 0.0005     # 0.05% baseline
     market_impact_factor: float = 0.10   # coefficient in √model
     max_adv_participation: float = 0.10  # max 10% of daily volume
@@ -236,7 +235,7 @@ class BacktesterV2:
         all_trades: list[dict] = []
         signals_log: list[dict] = []
         total_cost_breakdown: dict = {"commission": 0.0, "slippage": 0.0,
-                                       "spread": 0.0, "market_impact": 0.0}
+                                      "spread": 0.0, "market_impact": 0.0}
 
         for i, date in enumerate(all_dates[:-1]):
             next_date = all_dates[i + 1]
@@ -282,7 +281,7 @@ class BacktesterV2:
                     pnl = proceeds - pos["avg_cost"] * fill.filled_qty
                     reason = "stop_loss" if pnl_pct <= -(self.stop_loss_pct or 0) else "take_profit"
                     all_trades.append(_trade_dict(sym, "sell", fill, pnl,
-                                                   pos["entry_date"], str(next_date), reason))
+                                                  pos["entry_date"], str(next_date), reason))
                     _accumulate_costs(total_cost_breakdown, fill)
                     if fill.filled_qty >= pos["shares"] * 0.99:
                         del positions[sym]
@@ -326,7 +325,7 @@ class BacktesterV2:
                 cash += proceeds
                 pnl = proceeds - pos["avg_cost"] * fill.filled_qty
                 all_trades.append(_trade_dict(sig.symbol, "sell", fill, pnl,
-                                               pos["entry_date"], str(next_date), sig.reason))
+                                              pos["entry_date"], str(next_date), sig.reason))
                 _accumulate_costs(total_cost_breakdown, fill)
                 remaining = pos["shares"] - fill.filled_qty
                 if remaining < 1e-6:
@@ -366,7 +365,7 @@ class BacktesterV2:
                     "entry_date": str(next_date),
                 }
                 all_trades.append(_trade_dict(sig.symbol, "buy", fill, None,
-                                               str(next_date), None, sig.reason))
+                                              str(next_date), None, sig.reason))
                 _accumulate_costs(total_cost_breakdown, fill)
 
             # ── Daily snapshot ────────────────────────────────────────────────
@@ -390,7 +389,7 @@ class BacktesterV2:
                 cash += proceeds
                 pnl = proceeds - pos["avg_cost"] * fill.filled_qty
                 all_trades.append(_trade_dict(sym, "sell", fill, pnl,
-                                               pos["entry_date"], str(last_date), "end_of_test"))
+                                              pos["entry_date"], str(last_date), "end_of_test"))
 
         # ── Build result ──────────────────────────────────────────────────────
         closed_trades = [t for t in all_trades if t.get("pnl") is not None]
@@ -494,8 +493,8 @@ def _trade_dict(symbol, side, fill: FillRecord, pnl, entry_date, exit_date, reas
 
 def _accumulate_costs(acc: dict, fill: FillRecord) -> None:
     acc["commission"] += fill.commission
-    acc["slippage"]   += fill.slippage_cost
-    acc["spread"]     += fill.spread_cost
+    acc["slippage"] += fill.slippage_cost
+    acc["spread"] += fill.spread_cost
     acc["market_impact"] += fill.market_impact_cost
 
 
