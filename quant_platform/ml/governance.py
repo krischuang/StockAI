@@ -33,7 +33,7 @@ Retraining schedule
 import logging
 import pickle
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -206,7 +206,7 @@ class MLModelRegistry:
         artifact_path = self.model_dir / f"{model_name}_v{next_version}.pkl"
         with open(artifact_path, "wb") as f:
             pickle.dump({"model": model_object, "scaler": scaler,
-                          "version": next_version, "trained_at": datetime.utcnow().isoformat()}, f)
+                         "version": next_version, "trained_at": datetime.utcnow().isoformat()}, f)
 
         # Register in DB
         version_id = database.save_model_version(
@@ -250,7 +250,7 @@ class MLModelRegistry:
         self,
         model_name: str,
         retrain_interval_days: int = 30,
-        auc_drop_threshold: float = 0.05,
+        _auc_drop_threshold: float = 0.05,
     ) -> tuple[bool, str]:
         """Check if retraining is warranted. Returns (should_retrain, reason)."""
         active = database.get_active_model(model_name)

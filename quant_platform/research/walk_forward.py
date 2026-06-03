@@ -124,7 +124,7 @@ class WalkForwardEngine:
             )
             strategy_instance = strategy_class(**(base_params or {}))
             best_params, is_sharpe = optimizer.run(strategy_class, is_data,
-                                                    strategy_instance.get_parameter_space())
+                                                   strategy_instance.get_parameter_space())
 
             # ── Evaluate on OOS ───────────────────────────────────────────────
             bt = Backtester(**self.backtester_cfg)
@@ -195,7 +195,6 @@ class WalkForwardEngine:
             else:
                 # Rolling: each window shifts forward
                 w_start = i * window_size
-                w_end = min(w_start + window_size, n - 1)
                 is_start = dates[w_start]
                 is_end = dates[min(w_start + int(window_size * self.is_pct), n - 2)]
 

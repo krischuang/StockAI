@@ -150,7 +150,7 @@ class PortfolioConstructor:
         weights = {sym: float(w) for sym, w in zip(symbols, w_opt)}
         vol = self._portfolio_vol(w_opt, cov)
         risk_contribs = {sym: float(rc) for sym, rc in zip(symbols,
-            w_opt * (cov @ w_opt) / (w_opt @ cov @ w_opt + 1e-12))}
+                                                           w_opt * (cov @ w_opt) / (w_opt @ cov @ w_opt + 1e-12))}
         return weights, {"portfolio_vol": vol, "risk_contributions": risk_contribs}
 
     def _volatility_target(self, symbols, mu, cov) -> tuple[dict, dict]:
@@ -190,7 +190,6 @@ class PortfolioConstructor:
         """Maximise Sharpe ratio via SLSQP."""
         n = len(symbols)
         w0 = np.ones(n) / n
-        rf_daily = 0.05 / TRADING_DAYS
 
         def _neg_sharpe(w):
             ret = float(mu @ w) * TRADING_DAYS

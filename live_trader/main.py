@@ -15,10 +15,6 @@ import logging
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
-
-import yaml
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
@@ -83,7 +79,6 @@ def main() -> None:
                 time.sleep(61)  # avoid double-firing within the same minute
             else:
                 time.sleep(30)
-        return
 
     # Default: single run
     run_once(dry_run=args.dry_run)

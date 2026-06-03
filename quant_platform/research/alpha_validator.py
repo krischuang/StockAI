@@ -21,8 +21,7 @@ Recommendation logic
 """
 
 import logging
-from dataclasses import dataclass, field
-from typing import NamedTuple
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -121,7 +120,7 @@ class AlphaReport:
             print(f"    • {r}")
         print("-" * 65)
         sig = self.significance
-        print(f"  Returns Significance:")
+        print("  Returns Significance:")
         print(f"    t-stat={sig.t_statistic:.3f}  p-value={sig.p_value:.4f}  "
               f"{'✓ SIGNIFICANT' if sig.is_significant else '✗ NOT significant'}")
         ci = self.sharpe_ci
@@ -131,7 +130,7 @@ class AlphaReport:
         print(f"  Alpha Decay Slope   : {self.alpha_decay_slope:+.4f} per day"
               f"  {'⚠ DECAYING' if self.alpha_decay_slope < -0.001 else '✓ stable'}")
         r = self.regime
-        print(f"  Regime Sharpe:")
+        print("  Regime Sharpe:")
         print(f"    Bull   : {r.bull_sharpe:+.2f} ({r.bull_days} days)")
         print(f"    Bear   : {r.bear_sharpe:+.2f} ({r.bear_days} days)")
         print(f"    Sideways: {r.sideways_sharpe:+.2f} ({r.sideways_days} days)")
@@ -185,12 +184,12 @@ class AlphaValidator:
             bench_ret = pd.Series(0.0, index=daily_ret.index)
 
         # ── Run all tests ─────────────────────────────────────────────────────
-        sig    = self._significance_test(daily_ret)
+        sig = self._significance_test(daily_ret)
         sharpe_ci = self._bootstrap_sharpe_ci(daily_ret)
-        ir     = self._information_ratio(daily_ret, bench_ret)
-        decay  = self._alpha_decay(daily_ret)
+        ir = self._information_ratio(daily_ret, bench_ret)
+        decay = self._alpha_decay(daily_ret)
         regime = self._regime_analysis(daily_ret, bench_ret)
-        cusum  = self._cusum_test(daily_ret)
+        cusum = self._cusum_test(daily_ret)
         periods = self._period_table(equity)
 
         recommendation, reasons = self._recommend(sig, sharpe_ci, ir, decay, cusum, regime)
@@ -296,9 +295,9 @@ class AlphaValidator:
         """
         bench_20d = bench_returns.rolling(20).sum().reindex(returns.index)
 
-        bull_mask   = bench_20d > 0.03
-        bear_mask   = bench_20d < -0.03
-        side_mask   = ~bull_mask & ~bear_mask
+        bull_mask = bench_20d > 0.03
+        bear_mask = bench_20d < -0.03
+        side_mask = ~bull_mask & ~bear_mask
 
         def _ann_sharpe(r: pd.Series) -> float:
             r = r.dropna()
@@ -409,7 +408,7 @@ class AlphaValidator:
             score += 2
             reasons.append(f"Sharpe CI [{sharpe_ci.ci_low:.2f}, {sharpe_ci.ci_high:.2f}] — positive edge confirmed")
         else:
-            reasons.append(f"Sharpe 95% CI includes zero — edge uncertain")
+            reasons.append("Sharpe 95% CI includes zero — edge uncertain")
 
         if ir > 0.30:
             score += 1
