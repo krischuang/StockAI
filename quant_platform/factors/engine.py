@@ -65,7 +65,7 @@ class FactorEngine:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def compute_and_persist(self, price_data: dict[str, pd.DataFrame],
-                             date_str: str | None = None) -> list[FactorScore]:
+                            date_str: str | None = None) -> list[FactorScore]:
         scores = self.score(price_data)
         date = date_str or pd.Timestamp.today().strftime("%Y-%m-%d")
         rows = [

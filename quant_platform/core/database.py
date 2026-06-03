@@ -248,8 +248,8 @@ def get_latest_factor_date() -> str | None:
 # ── Portfolio snapshots ───────────────────────────────────────────────────────
 
 def save_portfolio_snapshot(date: str, nav: float, cash: float,
-                             num_positions: int, method: str,
-                             allocations: dict, metrics: dict) -> None:
+                            num_positions: int, method: str,
+                            allocations: dict, metrics: dict) -> None:
     with _connect() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO portfolio_snapshots
@@ -271,9 +271,9 @@ def get_portfolio_history(limit: int = 252) -> list[dict]:
 # ── Risk snapshots ────────────────────────────────────────────────────────────
 
 def save_risk_snapshot(date: str, var_95: float, var_99: float, es: float,
-                        max_pos_pct: float, sector_exposures: dict,
-                        stress_results: dict, is_halted: bool = False,
-                        halt_reason: str | None = None) -> None:
+                       max_pos_pct: float, sector_exposures: dict,
+                       stress_results: dict, is_halted: bool = False,
+                       halt_reason: str | None = None) -> None:
     with _connect() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO risk_snapshots
@@ -496,7 +496,7 @@ def get_all_lifecycles(status: str | None = None) -> list[dict]:
 
 
 def save_strategy_pnl(strategy_id: str, date: str, pnl: float, pnl_pct: float,
-                       nav: float, num_trades: int = 0) -> None:
+                      nav: float, num_trades: int = 0) -> None:
     with _connect() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO strategy_daily_pnl
@@ -518,7 +518,7 @@ def get_strategy_pnl(strategy_id: str, days: int = 90) -> list[dict]:
 # ── Kill switch ───────────────────────────────────────────────────────────────
 
 def log_kill_switch(switch_type: str, action: str, reason: str = "",
-                     strategy_id: str | None = None, activated_by: str = "system") -> str:
+                    strategy_id: str | None = None, activated_by: str = "system") -> str:
     kid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
@@ -544,7 +544,7 @@ def get_active_kill_switches() -> list[dict]:
 # ── Loss limit events ─────────────────────────────────────────────────────────
 
 def save_loss_limit_event(limit_type: str, limit_pct: float, actual_pct: float,
-                           action: str) -> str:
+                          action: str) -> str:
     eid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
@@ -571,7 +571,7 @@ def create_paper_run(strategy_id: str, starting_capital: float) -> str:
 
 
 def complete_paper_run(run_id: str, ending_capital: float, metrics: dict,
-                        decision: str, rejection_reason: str = "") -> None:
+                       decision: str, rejection_reason: str = "") -> None:
     with _connect() as conn:
         conn.execute(
             """UPDATE paper_trading_runs
@@ -586,8 +586,8 @@ def complete_paper_run(run_id: str, ending_capital: float, metrics: dict,
 # ── Attribution reports ───────────────────────────────────────────────────────
 
 def save_attribution_report(period_start: str, period_end: str, period_type: str,
-                              strategy_attr: dict, sector_attr: dict, asset_attr: dict,
-                              total_pnl: float, total_return_pct: float) -> str:
+                            strategy_attr: dict, sector_attr: dict, asset_attr: dict,
+                            total_pnl: float, total_return_pct: float) -> str:
     rid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
@@ -614,7 +614,7 @@ def get_attribution_reports(period_type: str = "monthly", limit: int = 12) -> li
 # ── ML model versions ─────────────────────────────────────────────────────────
 
 def save_model_version(model_name: str, version: int, train_start: str, train_end: str,
-                        val_auc: float, feature_importance: dict) -> str:
+                       val_auc: float, feature_importance: dict) -> str:
     mid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
@@ -652,9 +652,9 @@ def get_active_model(model_name: str) -> dict | None:
 # ── Alpha validation reports ──────────────────────────────────────────────────
 
 def save_alpha_report(strategy_id: str, p_value: float, sharpe_ci: tuple,
-                       ir: float, rolling_trend: float, regime_bull: float,
-                       regime_bear: float, cusum_alert: bool,
-                       recommendation: str, full_report: dict) -> str:
+                      ir: float, rolling_trend: float, regime_bull: float,
+                      regime_bear: float, cusum_alert: bool,
+                      recommendation: str, full_report: dict) -> str:
     rid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(

@@ -82,7 +82,7 @@ def plot_results(df: pd.DataFrame, portfolio, args):
     equity_df["date"] = pd.to_datetime(equity_df["date"])
 
     # Pull buy and sell events from the signal column
-    buys  = df[df["signal"] == 1]
+    buys = df[df["signal"] == 1]
     sells = df[df["signal"] == -1]
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), sharex=False)
@@ -90,8 +90,10 @@ def plot_results(df: pd.DataFrame, portfolio, args):
 
     # --- Top panel: price + MAs ---
     ax1.plot(df["Date"], df["Close"],    label="Close Price",       color="black",  linewidth=1.0)
-    ax1.plot(df["Date"], df["short_ma"], label=f"Short MA ({args.short}d)", color="blue",  linewidth=1.2, linestyle="--")
-    ax1.plot(df["Date"], df["long_ma"],  label=f"Long MA  ({args.long}d)",  color="orange", linewidth=1.2, linestyle="--")
+    ax1.plot(df["Date"], df["short_ma"],
+             label=f"Short MA ({args.short}d)", color="blue", linewidth=1.2, linestyle="--")
+    ax1.plot(df["Date"], df["long_ma"],
+             label=f"Long MA ({args.long}d)", color="orange", linewidth=1.2, linestyle="--")
 
     ax1.scatter(buys["Date"],  buys["Close"],  marker="^", color="green", s=80, zorder=5, label="Buy")
     ax1.scatter(sells["Date"], sells["Close"], marker="v", color="red",   s=80, zorder=5, label="Sell")
@@ -133,7 +135,7 @@ def main():
 
     print(f"\nGenerating signals  (short={args.short}d, long={args.long}d) ...")
     df = generate_signals(df, short_window=args.short, long_window=args.long)
-    num_buys  = (df["signal"] == 1).sum()
+    num_buys = (df["signal"] == 1).sum()
     num_sells = (df["signal"] == -1).sum()
     print(f"  {num_buys} buy signal(s), {num_sells} sell signal(s) detected")
 

@@ -66,7 +66,9 @@ def fetch(symbol: str, days: int = 90, exchange_id: str = "binance") -> pd.DataF
     return fetch_stock(symbol, days)
 
 
-def fetch_universe(stocks: list[str], cryptos: list[str], days: int = 90, exchange_id: str = "binance") -> dict[str, pd.DataFrame]:
+def fetch_universe(
+    stocks: list[str], cryptos: list[str], days: int = 90, exchange_id: str = "binance"
+) -> dict[str, pd.DataFrame]:
     """Fetch data for a full universe of symbols. Returns {symbol: df}."""
     result: dict[str, pd.DataFrame] = {}
     for sym in stocks:
