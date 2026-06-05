@@ -164,17 +164,23 @@ function Badge({ action }: { action: string }) {
 export default function Dashboard() {
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const [reports, setReports] = useState<ReportsResponse | null>(null)
+  const [livePrices, setLivePrices] = useState<Record<string, number>>({})
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
   const [loading, setLoading] = useState(true)
 
   const refresh = useCallback(async () => {
     try {
-      const [portRes, repRes] = await Promise.all([
+      const [portRes, repRes, priceRes] = await Promise.all([
         fetch('/api/portfolio'),
         fetch('/api/reports'),
+        fetch('/api/prices'),
       ])
       setPortfolio(await portRes.json())
       setReports(await repRes.json())
+      const priceData = await priceRes.json()
+      if (priceData.prices && Object.keys(priceData.prices).length > 0) {
+        setLivePrices(priceData.prices)
+      }
       setLastUpdated(new Date())
     } catch (e) {
       console.error('fetch error', e)
@@ -337,8 +343,14 @@ export default function Dashboard() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Open Positions */}
             <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-              <h2 className="text-xs text-gray-500 uppercase tracking-wider font-medium mb-4">
+              <h2 className="text-xs text-gray-500 uppercase tracking-wider font-medium mb-4 flex items-center gap-2">
                 Open Positions ({Object.keys(openPositions).length})
+                {Object.keys(livePrices).length > 0 && (
+                  <span className="text-emerald-400 text-xs font-normal flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse inline-block" />
+                    live prices
+                  </span>
+                )}
               </h2>
               {Object.keys(openPositions).length > 0 ? (
                 <div className="overflow-x-auto">
@@ -354,13 +366,14 @@ export default function Dashboard() {
                     </thead>
                     <tbody>
                       {Object.entries(openPositions).map(([sym, pos]) => {
+                        const current = livePrices[sym] ?? pos.current
                         const pnlPct =
-                          pos.current != null
-                            ? ((pos.current - pos.avg_cost) / pos.avg_cost) * 100
+                          current != null
+                            ? ((current - pos.avg_cost) / pos.avg_cost) * 100
                             : null
                         const pnlAbs =
-                          pos.current != null
-                            ? (pos.current - pos.avg_cost) * pos.shares
+                          current != null
+                            ? (current - pos.avg_cost) * pos.shares
                             : null
                         return (
                           <tr key={sym} className="border-b border-gray-800/40 hover:bg-gray-800/20">
@@ -372,7 +385,7 @@ export default function Dashboard() {
                               {usd(pos.avg_cost)}
                             </td>
                             <td className="py-2.5 text-right font-mono text-gray-300">
-                              {pos.current != null ? usd(pos.current) : <span className="text-gray-700">—</span>}
+                              {current != null ? usd(current) : <span className="text-gray-700">—</span>}
                             </td>
                             <td className="py-2.5 text-right font-mono">
                               {pnlPct != null ? (

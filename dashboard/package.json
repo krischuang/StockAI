@@ -8,6 +8,7 @@
     "start": "next start"
   },
   "dependencies": {
+    "ioredis": "^5.11.1",
     "next": "15.3.2",
     "react": "^19",
     "react-dom": "^19",
