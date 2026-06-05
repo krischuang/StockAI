@@ -24,6 +24,7 @@ Usage
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 import numpy as np
@@ -185,11 +186,10 @@ class FactorEngine:
     # ── Fundamentals ─────────────────────────────────────────────────────────
 
     def _fetch_fundamentals(self, symbols: list[str]) -> dict[str, dict]:
-        result: dict[str, dict] = {}
-        for sym in symbols:
+        def _fetch_one(sym: str) -> tuple[str, dict]:
             try:
                 info = yf.Ticker(sym).info
-                result[sym] = {
+                return sym, {
                     "trailingPE": info.get("trailingPE"),
                     "returnOnEquity": info.get("returnOnEquity"),
                     "revenueGrowth": info.get("revenueGrowth"),
@@ -198,5 +198,12 @@ class FactorEngine:
                 }
             except Exception as e:
                 logger.debug("Fundamental fetch failed for %s: %s", sym, e)
-                result[sym] = {}
+                return sym, {}
+
+        result: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=min(len(symbols), 10)) as pool:
+            futures = {pool.submit(_fetch_one, sym): sym for sym in symbols}
+            for future in as_completed(futures):
+                sym, data = future.result()
+                result[sym] = data
         return result
