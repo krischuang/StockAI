@@ -155,12 +155,16 @@ function Badge({ action }: { action: string }) {
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 
+type RunState = 'idle' | 'running' | 'done' | 'error'
+
 export default function Dashboard() {
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const [reports, setReports] = useState<ReportsResponse | null>(null)
   const [livePrices, setLivePrices] = useState<Record<string, number>>({})
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
   const [loading, setLoading] = useState(true)
+  const [runState, setRunState] = useState<RunState>('idle')
+  const [runOutput, setRunOutput] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -182,6 +186,27 @@ export default function Dashboard() {
       setLoading(false)
     }
   }, [])
+
+  const runTrader = useCallback(async () => {
+    setRunState('running')
+    setRunOutput(null)
+    try {
+      const res = await fetch('http://localhost:8000/api/trader/run', { method: 'POST' })
+      const data = await res.json()
+      if (!res.ok) {
+        setRunOutput(data.detail ?? 'Unknown error')
+        setRunState('error')
+      } else {
+        setRunOutput(data.output ?? '')
+        setRunState('done')
+        refresh()
+      }
+    } catch {
+      setRunOutput('Could not reach the backend at localhost:8000')
+      setRunState('error')
+    }
+    setTimeout(() => setRunState('idle'), 5_000)
+  }, [refresh])
 
   useEffect(() => {
     refresh()
@@ -216,6 +241,12 @@ export default function Dashboard() {
         <div className="flex items-center gap-3">
           <h1 className="text-xl font-bold text-white">Stock System</h1>
           <span className="text-gray-600 text-sm hidden sm:block">Live Trading Dashboard</span>
+          <a
+            href="/stocks"
+            className="text-gray-500 hover:text-white text-xs border border-gray-800 hover:border-gray-600 rounded-lg px-3 py-1.5 transition-colors hidden sm:block"
+          >
+            Stock Lookup →
+          </a>
         </div>
         <div className="flex items-center gap-4 text-sm">
           {isLive && (
@@ -241,6 +272,27 @@ export default function Dashboard() {
               Updated {lastUpdated.toLocaleTimeString()}
             </span>
           )}
+          <button
+            onClick={runTrader}
+            disabled={runState === 'running'}
+            className={`text-xs font-medium rounded-lg px-3 py-1.5 transition-colors border ${
+              runState === 'running'
+                ? 'border-blue-700 text-blue-400 cursor-not-allowed'
+                : runState === 'done'
+                  ? 'border-emerald-700 text-emerald-400'
+                  : runState === 'error'
+                    ? 'border-red-700 text-red-400'
+                    : 'border-gray-700 text-gray-400 hover:border-gray-500 hover:text-white'
+            }`}
+          >
+            {runState === 'running'
+              ? 'Running…'
+              : runState === 'done'
+                ? 'Done ✓'
+                : runState === 'error'
+                  ? 'Failed ✗'
+                  : 'Run Trader'}
+          </button>
           <button
             onClick={refresh}
             className="text-gray-400 hover:text-white text-xs border border-gray-700 hover:border-gray-500 rounded-lg px-3 py-1.5 transition-colors"
@@ -530,6 +582,46 @@ export default function Dashboard() {
           </div>
         </>
       )}
+
+      {/* ── Bottom Drawer ── */}
+      <div
+        className={`fixed bottom-0 left-0 right-0 z-50 transition-transform duration-300 ease-in-out ${
+          runOutput ? 'translate-y-0' : 'translate-y-full'
+        }`}
+      >
+        <div
+          className={`border-t ${
+            runState === 'error' ? 'border-red-800' : 'border-emerald-800'
+          } bg-gray-950`}
+        >
+          <div
+            className={`flex items-center justify-between px-5 py-2.5 border-b ${
+              runState === 'error' ? 'border-red-900/50' : 'border-emerald-900/50'
+            }`}
+          >
+            <span
+              className={`text-xs font-medium uppercase tracking-wider ${
+                runState === 'error' ? 'text-red-400' : 'text-emerald-400'
+              }`}
+            >
+              {runState === 'error' ? 'Trader — Failed' : 'Trader — Output'}
+            </span>
+            <button
+              onClick={() => setRunOutput(null)}
+              className="text-gray-500 hover:text-white text-xs px-2 py-0.5 rounded transition-colors"
+            >
+              ✕ Close
+            </button>
+          </div>
+          <pre
+            className={`px-5 py-4 text-xs font-mono whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto ${
+              runState === 'error' ? 'text-red-300' : 'text-emerald-300'
+            }`}
+          >
+            {runOutput}
+          </pre>
+        </div>
+      </div>
     </div>
   )
 }
