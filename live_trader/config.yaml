@@ -9,6 +9,7 @@ universe:
     - GOOGL
     - AMZN
     - NVDA
+    - TSM
     - SPY
     - QQQ
   crypto:

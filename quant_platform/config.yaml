@@ -30,7 +30,7 @@ research:
 
 factors:
   universe:
-    stocks: [AAPL, MSFT, GOOGL, AMZN, NVDA, META, TSLA, BRK-B, JPM, JNJ,
+    stocks: [AAPL, MSFT, GOOGL, AMZN, NVDA, TSM, META, TSLA, BRK-B, JPM, JNJ,
              V, UNH, XOM, PG, MA, HD, CVX, MRK, ABBV, PEP,
              COST, AVGO, WMT, BAC, KO, PFE, TMO, CSCO, ACN, MCD,
              DIS, ADBE, CRM, NKE, NFLX, LIN, TXN, QCOM, HON, UPS,
