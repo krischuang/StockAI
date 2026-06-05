@@ -26,3 +26,11 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Node / dashboard
+dashboard/node_modules/
+dashboard/.next/
+dashboard/tsconfig.tsbuildinfo
+dashboard/next-env.d.ts
+# pnpm virtual store (local, not committed)
+.pnpm-store/
