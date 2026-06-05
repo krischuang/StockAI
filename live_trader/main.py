@@ -14,7 +14,8 @@ import argparse
 import logging
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
@@ -32,8 +33,8 @@ def main() -> None:
     args = parser.parse_args()
 
     # Lazy imports to avoid slow startup when just checking --help
-    from live_trader.runner import run_once, load_config
     from live_trader.portfolio import Portfolio
+    from live_trader.runner import load_config, run_once
 
     if args.reset:
         cfg = load_config()
@@ -70,7 +71,7 @@ def main() -> None:
         run_hour, run_minute = map(int, run_time_str.split(":"))
         logger.info("Scheduler started — will run daily at %s UTC", run_time_str)
         while True:
-            now = datetime.now(tz=timezone.utc)
+            now = datetime.now(tz=UTC)
             if now.hour == run_hour and now.minute == run_minute:
                 try:
                     run_once(dry_run=args.dry_run)

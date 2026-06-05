@@ -9,7 +9,7 @@ The research pipeline, AI agent, and execution engine all reference REGISTRY.
 """
 
 from .base import BaseStrategy
-from .examples import MACrossoverStrategy, RSIMeanReversionStrategy, MomentumStrategy
+from .examples import MACrossoverStrategy, MomentumStrategy, RSIMeanReversionStrategy
 
 REGISTRY: dict[str, type[BaseStrategy]] = {
     "ma_crossover": MACrossoverStrategy,

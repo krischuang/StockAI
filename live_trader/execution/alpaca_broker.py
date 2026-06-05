@@ -20,8 +20,8 @@ class AlpacaBroker:
     def __init__(self, portfolio: Portfolio, paper: bool = True):
         try:
             import alpaca_trade_api as tradeapi
-        except ImportError:
-            raise ImportError("Run: pip install alpaca-trade-api")
+        except ImportError as exc:
+            raise ImportError("Run: pip install alpaca-trade-api") from exc
 
         base_url = "https://paper-api.alpaca.markets" if paper else "https://api.alpaca.markets"
         self.api = tradeapi.REST(

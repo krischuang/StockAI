@@ -136,7 +136,7 @@ class MonteCarloEngine:
         pct_levels = [5, 25, 50, 75, 95]
         pct_terminals = np.percentile(terminal, pct_levels)
         path_percentiles: dict[str, list[float]] = {}
-        for level, target in zip(pct_levels, pct_terminals):
+        for level, target in zip(pct_levels, pct_terminals, strict=False):
             idx = int(np.argmin(np.abs(terminal - target)))
             path_percentiles[f"p{level}"] = equity_paths[idx].tolist()
 

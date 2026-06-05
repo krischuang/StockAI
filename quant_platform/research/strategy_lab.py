@@ -10,7 +10,6 @@ Full pipeline:
 """
 
 import logging
-from typing import Type
 
 import pandas as pd
 import yfinance as yf
@@ -75,7 +74,7 @@ class StrategyLab:
 
     def run_full_pipeline(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         symbols: list[str],
         days: int | None = None,
         start: str | None = None,
@@ -175,7 +174,7 @@ class StrategyLab:
 
     def backtest(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict[str, pd.DataFrame],
         params: dict | None = None,
     ) -> BacktestResult:
@@ -185,7 +184,7 @@ class StrategyLab:
 
     def optimise(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict[str, pd.DataFrame],
     ) -> tuple[dict, float]:
         opt_cfg = self.research_cfg.get("optimizer", {})
@@ -198,7 +197,7 @@ class StrategyLab:
 
     def walk_forward(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict[str, pd.DataFrame],
         base_params: dict | None = None,
     ) -> WFOResult:

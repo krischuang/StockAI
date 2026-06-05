@@ -1,7 +1,7 @@
-from .base import Signal, BaseStrategy
+from .base import BaseStrategy, Signal
 from .ma_crossover import MACrossoverStrategy
-from .rsi_mean_reversion import RSIMeanReversionStrategy
 from .momentum import MomentumStrategy
+from .rsi_mean_reversion import RSIMeanReversionStrategy
 
 REGISTRY: dict[str, type[BaseStrategy]] = {
     "ma_crossover": MACrossoverStrategy,

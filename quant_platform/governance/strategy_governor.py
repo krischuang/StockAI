@@ -34,7 +34,7 @@ Auto-pause triggers (checked daily)
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 
 import numpy as np
 import pandas as pd
@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 # ── State machine ─────────────────────────────────────────────────────────────
 
 
-class StrategyStatus(str, Enum):
+class StrategyStatus(StrEnum):
     RESEARCH = "research"
     BACKTESTING = "backtesting"
     PAPER = "paper"

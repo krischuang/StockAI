@@ -6,7 +6,6 @@ The walk-forward engine applies the optimal params to OOS data separately.
 """
 
 import logging
-from typing import Type
 
 import optuna
 import pandas as pd
@@ -33,7 +32,7 @@ class ParameterOptimizer:
 
     def run(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict[str, pd.DataFrame],
         param_space: ParameterSpace,
     ) -> tuple[dict, float]:
@@ -69,7 +68,7 @@ class ParameterOptimizer:
         logger.info("Optimisation complete: best Sharpe=%.3f  params=%s", best_sharpe, best_params)
         return best_params, best_sharpe
 
-    def _objective(self, trial: optuna.Trial, strategy_class: Type[BaseStrategy],
+    def _objective(self, trial: optuna.Trial, strategy_class: type[BaseStrategy],
                    data: dict[str, pd.DataFrame], space: ParameterSpace) -> float:
         params: dict = {}
         for name, bounds in space.params.items():

@@ -3,12 +3,12 @@ metrics.py
 Computes performance statistics from the backtest results.
 """
 
+
 import numpy as np
 import pandas as pd
-from typing import List
 
 
-def compute_metrics(equity_curve: List[dict], trades: list, risk_free_rate: float = 0.0) -> dict:
+def compute_metrics(equity_curve: list[dict], trades: list, risk_free_rate: float = 0.0) -> dict:
     """
     Given the equity curve and trade list, return a dictionary of performance metrics.
 

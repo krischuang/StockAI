@@ -23,7 +23,7 @@ All events are persisted to the database for audit.
 
 import logging
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 import pandas as pd
 
@@ -32,13 +32,13 @@ from ..core import database
 logger = logging.getLogger(__name__)
 
 
-class LimitWindow(str, Enum):
+class LimitWindow(StrEnum):
     DAILY = "daily"
     WEEKLY = "weekly"
     MONTHLY = "monthly"
 
 
-class LimitAction(str, Enum):
+class LimitAction(StrEnum):
     NONE = "none"
     WARN = "warn"
     REDUCE = "reduce"

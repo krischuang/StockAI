@@ -4,7 +4,6 @@ Tracks cash, positions, and trade history throughout the backtest.
 """
 
 from dataclasses import dataclass
-from typing import List
 
 
 @dataclass
@@ -35,8 +34,8 @@ class Portfolio:
         self.entry_price = 0.0
         self.entry_date = None
 
-        self.trades: List[Trade] = []
-        self.equity_curve: List[dict] = []  # one row per day: {date, portfolio_value}
+        self.trades: list[Trade] = []
+        self.equity_curve: list[dict] = []  # one row per day: {date, portfolio_value}
 
     # ------------------------------------------------------------------
     # Execution helpers

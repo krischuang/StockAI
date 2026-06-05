@@ -30,8 +30,8 @@ from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
 try:
-    import xgboost as xgb
     import lightgbm as lgb
+    import xgboost as xgb
     _HAS_BOOSTERS = True
 except ImportError:
     _HAS_BOOSTERS = False

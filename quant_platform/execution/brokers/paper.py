@@ -3,8 +3,7 @@
 import uuid
 from datetime import datetime
 
-from .base import (Account, BaseBroker, Order, OrderSide, OrderStatus,
-                   OrderType, Position)
+from .base import Account, BaseBroker, Order, OrderSide, OrderStatus, OrderType, Position
 
 
 class PaperBroker(BaseBroker):

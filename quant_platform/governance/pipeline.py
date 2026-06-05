@@ -93,14 +93,14 @@ class ResearchPipeline:
         oos_metrics = wfo_result.get("oos_metrics", {})
         oos_sharpe = oos_metrics.get("sharpe", 0.0)
         ok = oos_sharpe >= min_sharpe
-        criteria.append(("OOS Sharpe ≥ {:.2f}".format(min_sharpe), ok,
+        criteria.append((f"OOS Sharpe ≥ {min_sharpe:.2f}", ok,
                          f"actual={oos_sharpe:.3f}"))
 
         # ── Criterion 2: Drawdown ─────────────────────────────────────────────
         max_dd_limit = self.validation_cfg.get("max_drawdown", 0.20)
         oos_dd = abs(oos_metrics.get("max_drawdown", -1.0))
         ok = oos_dd <= max_dd_limit
-        criteria.append(("OOS max drawdown ≤ {:.0f}%".format(max_dd_limit * 100), ok,
+        criteria.append((f"OOS max drawdown ≤ {max_dd_limit * 100:.0f}%", ok,
                          f"actual={oos_dd*100:.1f}%"))
 
         # ── Criterion 3: Minimum trades ───────────────────────────────────────
@@ -113,7 +113,7 @@ class ResearchPipeline:
         degradation = wfo_result.get("mean_sharpe_degradation", 0.0)
         min_deg = self.validation_cfg.get("min_oos_to_is_sharpe", 0.50)
         ok = degradation >= min_deg
-        criteria.append(("IS/OOS degradation ≥ {:.2f}".format(min_deg), ok,
+        criteria.append((f"IS/OOS degradation ≥ {min_deg:.2f}", ok,
                          f"actual={degradation:.2f}"))
 
         # ── Criterion 5: WFO validation ───────────────────────────────────────

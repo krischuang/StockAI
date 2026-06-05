@@ -9,14 +9,13 @@ Usage:
 
 import argparse
 import os
-import pandas as pd
-import matplotlib.pyplot as plt
+
 import matplotlib.dates as mdates
-
+import matplotlib.pyplot as plt
+import pandas as pd
 from engine import load_data, run_backtest
-from strategies.moving_average_crossover import generate_signals
 from metrics import compute_metrics, print_metrics
-
+from strategies.moving_average_crossover import generate_signals
 
 # ---------------------------------------------------------------------------
 # CLI argument parsing

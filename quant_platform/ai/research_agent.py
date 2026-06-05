@@ -17,7 +17,6 @@ import json
 import logging
 import textwrap
 from dataclasses import dataclass
-from typing import Type
 
 import anthropic
 
@@ -74,7 +73,7 @@ class AIResearchAgent:
     def __init__(
         self,
         config: dict,
-        strategy_registry: dict[str, Type[BaseStrategy]],
+        strategy_registry: dict[str, type[BaseStrategy]],
         lab: StrategyLab,
     ) -> None:
         self.cfg = config.get("ai", {})
@@ -184,7 +183,7 @@ class AIResearchAgent:
     def _evaluate_hypothesis(
         self,
         h: StrategyHypothesis,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict,
     ) -> ResearchResult:
         rejection_reasons: list[str] = []

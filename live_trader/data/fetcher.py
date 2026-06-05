@@ -1,7 +1,7 @@
 """Unified data fetcher for US stocks (yfinance) and crypto (ccxt)."""
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -21,7 +21,7 @@ def _normalize(df: pd.DataFrame) -> pd.DataFrame:
 
 def fetch_stock(symbol: str, days: int = 90) -> pd.DataFrame:
     """Download OHLCV data for a US stock symbol via yfinance."""
-    end = datetime.now(tz=timezone.utc)
+    end = datetime.now(tz=UTC)
     start = end - timedelta(days=days)
     try:
         ticker = yf.Ticker(symbol)
@@ -45,7 +45,7 @@ def fetch_crypto(symbol: str, days: int = 90, exchange_id: str = "binance") -> p
 
     try:
         exchange = getattr(ccxt, exchange_id)({"enableRateLimit": True})
-        since_ms = int((datetime.now(tz=timezone.utc) - timedelta(days=days)).timestamp() * 1000)
+        since_ms = int((datetime.now(tz=UTC) - timedelta(days=days)).timestamp() * 1000)
         raw = exchange.fetch_ohlcv(symbol, timeframe="1d", since=since_ms, limit=days + 5)
         if not raw:
             logger.warning("No data returned for %s on %s", symbol, exchange_id)

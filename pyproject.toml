@@ -1,0 +1,37 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [".venv", "__pycache__", "build", "dist", ".git", "node_modules"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes (unused imports, undefined names, etc.)
+    "I",   # isort (import ordering)
+    "UP",  # pyupgrade (modernise syntax)
+    "B",   # flake8-bugbear (likely bugs / bad practices)
+    "N",   # pep8-naming conventions
+]
+ignore = [
+    "E501",  # line too long — handled by ruff format
+    "B008",  # do not perform function calls in default arguments (FastAPI uses this)
+    "N803",  # argument name should be lowercase (ML code: X, y matrices)
+    "N806",  # variable should be lowercase (ML code: X_train, etc.)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["quant_platform", "live_trader", "backtesting_engine"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+strict_optional = true
+exclude = ["^\\.venv/", "^build/", "^dist/"]

@@ -11,7 +11,6 @@ measure of how the strategy would have performed in production.
 
 import logging
 from dataclasses import dataclass
-from typing import Type
 
 import numpy as np
 import pandas as pd
@@ -89,7 +88,7 @@ class WalkForwardEngine:
 
     def run(
         self,
-        strategy_class: Type[BaseStrategy],
+        strategy_class: type[BaseStrategy],
         data: dict[str, pd.DataFrame],
         base_params: dict | None = None,
     ) -> WFOResult:

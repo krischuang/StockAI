@@ -147,10 +147,10 @@ class PortfolioConstructor:
                           options={"maxiter": 1000, "ftol": 1e-12})
 
         w_opt = np.abs(result.x) / np.abs(result.x).sum()
-        weights = {sym: float(w) for sym, w in zip(symbols, w_opt)}
+        weights = {sym: float(w) for sym, w in zip(symbols, w_opt, strict=False)}
         vol = self._portfolio_vol(w_opt, cov)
         risk_contribs = {sym: float(rc) for sym, rc in zip(symbols,
-                                                           w_opt * (cov @ w_opt) / (w_opt @ cov @ w_opt + 1e-12))}
+                                                           w_opt * (cov @ w_opt) / (w_opt @ cov @ w_opt + 1e-12), strict=False)}
         return weights, {"portfolio_vol": vol, "risk_contributions": risk_contribs}
 
     def _volatility_target(self, symbols, mu, cov) -> tuple[dict, dict]:
@@ -163,7 +163,7 @@ class PortfolioConstructor:
             scale = min(scale, 1.0)   # long-only: no leverage beyond 1x
             w_arr = w_arr * scale
             # remainder goes to cash (zero weight here, handled by executor)
-        weights = {sym: float(w) for sym, w in zip(symbols, w_arr)}
+        weights = {sym: float(w) for sym, w in zip(symbols, w_arr, strict=False)}
         meta["scale_factor"] = float(scale) if current_vol > 1e-9 else 1.0
         meta["portfolio_vol"] = self._portfolio_vol(w_arr, cov)
         return weights, meta
@@ -182,7 +182,7 @@ class PortfolioConstructor:
         except np.linalg.LinAlgError:
             return self._equal_weight(symbols, mu, cov)
 
-        weights = {sym: float(w) for sym, w in zip(symbols, kelly_weights)}
+        weights = {sym: float(w) for sym, w in zip(symbols, kelly_weights, strict=False)}
         vol = self._portfolio_vol(kelly_weights, cov)
         return weights, {"portfolio_vol": vol, "kelly_fraction": self.kelly_fraction}
 
@@ -211,7 +211,7 @@ class PortfolioConstructor:
         if total > 1e-9:
             w_opt /= total
 
-        weights = {sym: float(w) for sym, w in zip(symbols, w_opt)}
+        weights = {sym: float(w) for sym, w in zip(symbols, w_opt, strict=False)}
         vol = self._portfolio_vol(w_opt, cov)
         ret = float(mu @ w_opt) * TRADING_DAYS
         sharpe = (ret - 0.05) / vol if vol > 0 else 0.0
