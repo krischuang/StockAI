@@ -178,8 +178,8 @@ class LossLimitManager:
 
 
 def _nav_n_days_ago(series: pd.Series, n: int) -> float | None:
-    if len(series) > n:
-        return float(series.iloc[-(n + 1)])
+    if len(series) >= n:
+        return float(series.iloc[-(n + 1)] if len(series) > n else series.iloc[0])
     return None
 
 

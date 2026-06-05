@@ -245,7 +245,7 @@ class StrategyGovernor:
             recent_pnl_pct = [r["pnl_pct"] for r in pnl_history[-30:]]
             pnl_arr = np.array(recent_pnl_pct)
             rolling_sharpe = float(pnl_arr.mean() / (pnl_arr.std() + 1e-9) * np.sqrt(252))
-            if rolling_sharpe < min_sharpe_limit and rolling_sharpe < 0:
+            if rolling_sharpe < min_sharpe_limit:
                 reason = f"30-day Sharpe {rolling_sharpe:.2f} < {min_sharpe_limit}"
                 events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
                                          metric_value=rolling_sharpe, threshold=min_sharpe_limit))

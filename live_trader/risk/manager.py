@@ -84,7 +84,7 @@ class RiskManager:
                 return RiskDecision(symbol=signal.symbol, action="hold", shares=0,
                                     reason="Already holding position")
 
-            max_dollar = total_equity * self.max_position_pct * signal.strength
+            max_dollar = total_equity * self.max_position_pct * min(signal.strength, 1.0)
             cost_per_share = price * (1 + self.commission_rate)
             shares = max_dollar / cost_per_share
             shares = max(0, shares)
