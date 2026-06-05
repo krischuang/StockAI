@@ -155,8 +155,10 @@ class Portfolio:
         raw = json.loads(STATE_FILE.read_text())
         self.cash = raw["cash"]
         self.starting_capital = raw["starting_capital"]
-        self.peak_equity = raw.get("peak_equity", raw["cash"])
-        self.positions = {s: Position(**p) for s, p in raw.get("positions", {}).items()}
+        positions_loaded = {s: Position(**p) for s, p in raw.get("positions", {}).items()}
+        cost_basis = sum(p.shares * p.avg_cost for p in positions_loaded.values())
+        self.peak_equity = raw.get("peak_equity", raw["cash"] + cost_basis)
+        self.positions = positions_loaded
         self.trades = [Trade(**t) for t in raw.get("trades", [])]
         self.equity_history = raw.get("equity_history", [])
 

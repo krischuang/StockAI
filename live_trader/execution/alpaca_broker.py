@@ -34,6 +34,10 @@ class AlpacaBroker:
 
     def execute(self, decision: RiskDecision, prices: dict[str, float]) -> bool:
         if decision.action == "buy" and decision.shares > 0:
+            price = prices.get(decision.symbol)
+            if not price:
+                logger.error("No price for %s — skipping buy to avoid zero-cost position", decision.symbol)
+                return False
             self.api.submit_order(
                 symbol=decision.symbol,
                 qty=decision.shares,
@@ -41,10 +45,13 @@ class AlpacaBroker:
                 type="market",
                 time_in_force="day",
             )
-            price = prices.get(decision.symbol, 0)
             self.portfolio.buy(decision.symbol, decision.shares, price, decision.reason)
             return True
         elif decision.action in ("sell", "exit_stop_loss", "exit_take_profit") and decision.shares > 0:
+            price = prices.get(decision.symbol)
+            if not price:
+                logger.error("No price for %s — skipping sell", decision.symbol)
+                return False
             self.api.submit_order(
                 symbol=decision.symbol,
                 qty=decision.shares,
@@ -52,7 +59,6 @@ class AlpacaBroker:
                 type="market",
                 time_in_force="day",
             )
-            price = prices.get(decision.symbol, 0)
             self.portfolio.sell(decision.symbol, decision.shares, price, decision.reason)
             return True
         return False
