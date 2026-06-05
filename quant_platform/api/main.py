@@ -26,14 +26,20 @@ Endpoints
   POST /api/ai/discover         Trigger AI strategy discovery session
 """
 
+import asyncio
 import logging
+import sys
 import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import json
+
 import yaml
+import yfinance as yf
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ..core import cache, database
@@ -336,3 +342,114 @@ def trigger_ai_discovery(req: AIDiscoverRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+# ── Live Trader ───────────────────────────────────────────────────────────────
+
+_trader_lock = asyncio.Lock()
+
+
+@app.post("/api/trader/run")
+async def run_trader():
+    if _trader_lock.locked():
+        raise HTTPException(status_code=409, detail="A trader run is already in progress")
+    async with _trader_lock:
+        project_root = Path(__file__).parent.parent.parent
+        # Prefer the venv Python so live_trader deps are always available
+        venv_python = project_root / ".venv" / "bin" / "python3"
+        executable = str(venv_python) if venv_python.exists() else sys.executable
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                executable, "-m", "live_trader.main",
+                cwd=project_root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=300)
+            except asyncio.TimeoutError:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Trader run timed out after 5 minutes")
+            output = stdout.decode(errors="replace")
+            if proc.returncode != 0:
+                raise HTTPException(status_code=500, detail=output[-3000:])
+            return {"status": "ok", "output": output[-3000:]}
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=traceback.format_exc()) from e
+
+
+@app.get("/api/trader/status")
+async def trader_status():
+    return {"running": _trader_lock.locked()}
+
+
+# ── Stock price stream ────────────────────────────────────────────────────────
+
+@app.get("/api/stock/stream")
+async def stream_stock_price(symbol: str):
+    """SSE endpoint — pushes a price tick every 2 seconds."""
+    sym = symbol.upper().strip()
+
+    async def generate():
+        while True:
+            try:
+                fi = yf.Ticker(sym).fast_info
+                price = fi.last_price
+                prev = fi.previous_close
+                change = price - prev
+                change_pct = (change / prev * 100) if prev else 0.0
+                payload = {
+                    "symbol": sym,
+                    "price": round(price, 4),
+                    "prev_close": round(prev, 4),
+                    "change": round(change, 4),
+                    "change_pct": round(change_pct, 4),
+                    "timestamp": __import__("datetime").datetime.utcnow().isoformat() + "Z",
+                }
+            except Exception as exc:
+                payload = {"symbol": sym, "error": str(exc)}
+            yield f"data: {json.dumps(payload)}\n\n"
+            await asyncio.sleep(2)
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/stock/intraday")
+def get_intraday(symbol: str):
+    """1-minute OHLCV bars for today with SMA20/50, EMA9, and VWAP overlays."""
+    sym = symbol.upper().strip()
+    try:
+        df = yf.Ticker(sym).history(period="1d", interval="1m")
+        if df.empty:
+            return {"symbol": sym, "bars": []}
+
+        close = df["Close"]
+        df["sma20"] = close.rolling(20).mean()
+        df["sma50"] = close.rolling(50).mean()
+        df["ema9"] = close.ewm(span=9, adjust=False).mean()
+        typical = (df["High"] + df["Low"] + df["Close"]) / 3
+        df["vwap"] = (typical * df["Volume"]).cumsum() / df["Volume"].cumsum()
+
+        def _val(v) -> float | None:
+            import math
+            return None if (v is None or math.isnan(float(v))) else round(float(v), 4)
+
+        bars = []
+        for ts, row in df.iterrows():
+            bars.append({
+                "time": str(ts)[:16],
+                "price": round(float(row["Close"]), 4),
+                "sma20": _val(row["sma20"]),
+                "sma50": _val(row["sma50"]),
+                "ema9":  _val(row["ema9"]),
+                "vwap":  _val(row["vwap"]),
+            })
+        return {"symbol": sym, "bars": bars}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
