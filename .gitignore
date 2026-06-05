@@ -12,6 +12,7 @@ build/
 live_trader/state/
 live_trader/reports/
 backtesting_engine/results/
+quant_platform/state/
 
 # Environment & secrets
 .env
