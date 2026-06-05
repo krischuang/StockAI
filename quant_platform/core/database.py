@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from . import cache
+
 _DB_PATH: Path | None = None
 
 
@@ -185,7 +187,16 @@ def save_backtest(strategy_id: str | None, data_start: str, data_end: str,
              wfo_window, wfo_period_type, int(is_valid),
              json.dumps(validation_notes or [])),
         )
+    cache.delete_pattern("research:*")
     return rid
+
+
+def get_backtest_run_by_id(run_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM backtest_runs WHERE id=?", (run_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
 
 
 def get_backtest_runs(strategy_id: str | None = None, limit: int = 100) -> list[dict]:
@@ -229,6 +240,7 @@ def save_factor_scores(date: str, scores: list[dict]) -> None:
                VALUES(:date,:symbol,:momentum,:value,:quality,:low_vol,:growth,:composite,:rank)""",
             [{**s, "date": date} for s in scores],
         )
+    cache.delete_pattern("factors:*")
 
 
 def get_factor_scores(date: str) -> list[dict]:
@@ -258,6 +270,7 @@ def save_portfolio_snapshot(date: str, nav: float, cash: float,
             (date, nav, cash, num_positions, method,
              json.dumps(allocations), json.dumps(metrics)),
         )
+    cache.delete_pattern("portfolio:*")
 
 
 def get_portfolio_history(limit: int = 252) -> list[dict]:
@@ -284,6 +297,7 @@ def save_risk_snapshot(date: str, var_95: float, var_99: float, es: float,
              json.dumps(sector_exposures), json.dumps(stress_results),
              int(is_halted), halt_reason),
         )
+    cache.delete_pattern("risk:*")
 
 
 def get_latest_risk_snapshot() -> dict | None:
@@ -308,6 +322,7 @@ def save_signal(symbol: str, action: str, strength: float, confidence: float,
             (sid, datetime.utcnow().isoformat(), symbol, strategy_id,
              action, strength, confidence, expected_return, reason),
         )
+    cache.delete_pattern("signals:*")
     return sid
 
 
@@ -324,6 +339,7 @@ def save_trade(symbol: str, side: str, quantity: float, price: float,
             (tid, datetime.utcnow().isoformat(), symbol, side, quantity, price,
              commission, slippage, pnl, strategy_id, signal_id, broker),
         )
+    cache.delete_pattern("trades:*")
     return tid
 
 

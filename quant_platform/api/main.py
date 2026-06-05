@@ -36,7 +36,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from ..core import database
+from ..core import cache, database
 
 logger = logging.getLogger(__name__)
 
@@ -74,27 +74,37 @@ app.add_middleware(
 
 @app.get("/api/status")
 def get_status():
+    key = "status:latest"
+    cached = cache.get(key)
+    if cached:
+        return cached
     risk = database.get_latest_risk_snapshot()
     runs = database.get_backtest_runs(limit=1)
     factor_date = database.get_latest_factor_date()
-    return {
+    result = {
         "status": "ok",
         "trading_halted": risk.get("is_halted", False) if risk else False,
         "halt_reason": risk.get("halt_reason") if risk else None,
         "last_backtest": runs[0].get("run_at") if runs else None,
         "last_factor_update": factor_date,
     }
+    cache.set(key, result, ttl=30)
+    return result
 
 
 # ── Portfolio ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/portfolio")
 def get_portfolio():
+    key = "portfolio:latest"
+    cached = cache.get(key)
+    if cached:
+        return cached
     history = database.get_portfolio_history(limit=1)
     if not history:
         return {"nav": 0, "cash": 0, "positions": {}, "metrics": {}}
     latest = history[0]
-    return {
+    result = {
         "nav": latest["nav"],
         "cash": latest["cash"],
         "num_positions": latest["num_positions"],
@@ -103,26 +113,39 @@ def get_portfolio():
         "metrics": latest["metrics"],
         "as_of": latest["date"],
     }
+    cache.set(key, result, ttl=60)
+    return result
 
 
 @app.get("/api/portfolio/history")
 def get_portfolio_history(limit: int = 252):
+    key = f"portfolio:history:{limit}"
+    cached = cache.get(key)
+    if cached:
+        return cached
     rows = database.get_portfolio_history(limit=limit)
-    return {
+    result = {
         "points": [
             {"date": r["date"], "nav": r["nav"], "cash": r["cash"]}
             for r in reversed(rows)
         ]
     }
+    cache.set(key, result, ttl=300)
+    return result
 
 
 # ── Risk ──────────────────────────────────────────────────────────────────────
 
 @app.get("/api/risk")
 def get_risk():
+    key = "risk:latest"
+    cached = cache.get(key)
+    if cached:
+        return cached
     snap = database.get_latest_risk_snapshot()
     if not snap:
         return {"message": "No risk snapshots found"}
+    cache.set(key, snap, ttl=60)
     return snap
 
 
@@ -130,8 +153,12 @@ def get_risk():
 
 @app.get("/api/research")
 def get_research_runs(limit: int = 50):
+    key = f"research:list:{limit}"
+    cached = cache.get(key)
+    if cached:
+        return cached
     runs = database.get_backtest_runs(limit=limit)
-    return {
+    result = {
         "runs": [
             {
                 "id": r["id"],
@@ -145,14 +172,20 @@ def get_research_runs(limit: int = 50):
             for r in runs
         ]
     }
+    cache.set(key, result, ttl=120)
+    return result
 
 
 @app.get("/api/research/{run_id}")
 def get_research_run(run_id: str):
-    runs = database.get_backtest_runs(limit=1000)
-    match = next((r for r in runs if r["id"] == run_id), None)
+    key = f"research:run:{run_id}"
+    cached = cache.get(key)
+    if cached:
+        return cached
+    match = database.get_backtest_run_by_id(run_id)
     if not match:
         raise HTTPException(status_code=404, detail="Run not found")
+    cache.set(key, match, ttl=86400)   # backtest results are immutable
     return match
 
 
@@ -193,31 +226,57 @@ def trigger_backtest(req: BacktestRequest):
 
 @app.get("/api/factors")
 def get_factors(limit: int = 50):
+    key = f"factors:latest:{limit}"
+    cached = cache.get(key)
+    if cached:
+        return cached
     date = database.get_latest_factor_date()
     if not date:
         return {"date": None, "scores": []}
     scores = database.get_factor_scores(date)
-    return {"date": date, "scores": scores[:limit]}
+    result = {"date": date, "scores": scores[:limit]}
+    cache.set(key, result, ttl=3600)   # factor scores change once per trading day
+    return result
+
+
+# ── Live prices (from Redis) ──────────────────────────────────────────────────
+
+@app.get("/api/prices")
+def get_live_prices():
+    """Return the latest market prices pushed by the live trader."""
+    return {"prices": cache.get_prices()}
 
 
 # ── Signals & trades ──────────────────────────────────────────────────────────
 
 @app.get("/api/signals")
 def get_signals():
+    key = "signals:recent"
+    cached = cache.get(key)
+    if cached:
+        return cached
     with database._connect() as conn:
         rows = conn.execute(
             "SELECT * FROM signals ORDER BY generated_at DESC LIMIT 100"
         ).fetchall()
-    return {"signals": [dict(r) for r in rows]}
+    result = {"signals": [dict(r) for r in rows]}
+    cache.set(key, result, ttl=30)
+    return result
 
 
 @app.get("/api/trades")
 def get_trades(limit: int = 100):
+    key = f"trades:recent:{limit}"
+    cached = cache.get(key)
+    if cached:
+        return cached
     with database._connect() as conn:
         rows = conn.execute(
             "SELECT * FROM trades ORDER BY executed_at DESC LIMIT ?", (limit,)
         ).fetchall()
-    return {"trades": [dict(r) for r in rows]}
+    result = {"trades": [dict(r) for r in rows]}
+    cache.set(key, result, ttl=30)
+    return result
 
 
 # ── ML ────────────────────────────────────────────────────────────────────────
