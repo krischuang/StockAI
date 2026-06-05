@@ -219,7 +219,7 @@ def trigger_backtest(req: BacktestRequest):
         raise
     except Exception as e:
         logger.error(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 # ── Factors ───────────────────────────────────────────────────────────────────
@@ -298,7 +298,7 @@ def trigger_ml_train(req: MLTrainRequest):
         result = pipeline.train(data)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 # ── AI Discovery ──────────────────────────────────────────────────────────────
@@ -335,4 +335,4 @@ def trigger_ai_discovery(req: AIDiscoverRequest):
             ],
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e

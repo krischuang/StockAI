@@ -112,11 +112,7 @@ function MetricCard({
   accent?: 'green' | 'red' | 'neutral'
 }) {
   const color =
-    accent === 'green'
-      ? 'text-emerald-400'
-      : accent === 'red'
-      ? 'text-red-400'
-      : 'text-white'
+    accent === 'green' ? 'text-emerald-400' : accent === 'red' ? 'text-red-400' : 'text-white'
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 flex flex-col gap-1">
       <span className="text-gray-500 text-xs uppercase tracking-wider">{label}</span>
@@ -149,9 +145,7 @@ function Badge({ action }: { action: string }) {
   return (
     <span
       className={`text-xs font-bold px-2 py-0.5 rounded ${
-        isBuy
-          ? 'bg-emerald-400/10 text-emerald-400'
-          : 'bg-red-400/10 text-red-400'
+        isBuy ? 'bg-emerald-400/10 text-emerald-400' : 'bg-red-400/10 text-red-400'
       }`}
     >
       {action.toUpperCase()}
@@ -333,7 +327,8 @@ export default function Dashboard() {
               <div className="h-60 flex flex-col items-center justify-center gap-2">
                 <div className="text-gray-600 text-sm">No equity history yet</div>
                 <div className="text-gray-700 text-xs">
-                  Run the trader to start tracking: <code className="text-gray-500">python -m live_trader.main</code>
+                  Run the trader to start tracking:{' '}
+                  <code className="text-gray-500">python -m live_trader.main</code>
                 </div>
               </div>
             )}
@@ -376,7 +371,10 @@ export default function Dashboard() {
                             ? (current - pos.avg_cost) * pos.shares
                             : null
                         return (
-                          <tr key={sym} className="border-b border-gray-800/40 hover:bg-gray-800/20">
+                          <tr
+                            key={sym}
+                            className="border-b border-gray-800/40 hover:bg-gray-800/20"
+                          >
                             <td className="py-2.5 font-mono font-semibold text-white">{sym}</td>
                             <td className="py-2.5 text-right font-mono text-gray-300">
                               {pos.shares.toFixed(4)}
@@ -393,7 +391,8 @@ export default function Dashboard() {
                                   {pct(pnlPct)}
                                   {pnlAbs != null && (
                                     <span className="ml-1 text-xs opacity-70">
-                                      ({pnlAbs >= 0 ? '+' : ''}{usd(pnlAbs)})
+                                      ({pnlAbs >= 0 ? '+' : ''}
+                                      {usd(pnlAbs)})
                                     </span>
                                   )}
                                 </span>
@@ -497,13 +496,9 @@ export default function Dashboard() {
                   const borderColor = isBuy
                     ? 'border-emerald-400/25'
                     : isSell
-                    ? 'border-red-400/25'
-                    : 'border-gray-700'
-                  const barColor = isBuy
-                    ? 'bg-emerald-400'
-                    : isSell
-                    ? 'bg-red-400'
-                    : 'bg-gray-600'
+                      ? 'border-red-400/25'
+                      : 'border-gray-700'
+                  const barColor = isBuy ? 'bg-emerald-400' : isSell ? 'bg-red-400' : 'bg-gray-600'
                   return (
                     <div key={i} className={`border ${borderColor} rounded-lg p-3`}>
                       <div className="flex items-center justify-between mb-1">

@@ -24,3 +24,7 @@ redis==5.2.1
 
 # Utilities
 requests==2.34.2
+
+# Dev / lint
+ruff
+mypy
