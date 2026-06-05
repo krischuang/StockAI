@@ -13,6 +13,7 @@ from .risk import RiskManager
 from .portfolio import Portfolio
 from .execution.paper_broker import PaperBroker
 from .reporter import generate_report
+from . import cache as redis_cache
 
 logger = logging.getLogger(__name__)
 CONFIG_FILE = Path(__file__).parent / "config.yaml"
@@ -42,6 +43,7 @@ def run_once(dry_run: bool = False) -> dict:
     # Latest close prices for each symbol
     prices: dict[str, float] = {sym: float(df["close"].iloc[-1]) for sym, df in data.items()}
     logger.info("Data ready for %d symbols", len(prices))
+    redis_cache.push_prices(prices)
 
     # 2. Load portfolio & risk manager
     risk_cfg = cfg["risk"]
@@ -79,6 +81,7 @@ def run_once(dry_run: bool = False) -> dict:
     strategy = REGISTRY[strategy_name](**strategy_params)
     signals = strategy.generate_signals(data)
     logger.info("Strategy '%s' generated %d signals", strategy_name, len(signals))
+    redis_cache.push_signals(signals, strategy_name)
 
     # 6. Size positions via risk manager
     entry_decisions = [risk.size_position(s, portfolio, prices[s.symbol])
@@ -94,6 +97,7 @@ def run_once(dry_run: bool = False) -> dict:
         broker = PaperBroker(portfolio)
         executed = broker.execute_many(all_decisions, prices)
         logger.info("Executed %d trades", executed)
+        redis_cache.push_trades(all_decisions, executed)
     else:
         logger.info("[DRY RUN] Would execute %d trades", len(all_decisions))
 
