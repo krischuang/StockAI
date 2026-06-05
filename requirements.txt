@@ -1,0 +1,26 @@
+# Core API
+fastapi==0.136.3
+uvicorn==0.48.0
+pydantic==2.13.4
+pyyaml==6.0.3
+
+# Data & quant
+pandas==3.0.3
+numpy==2.4.6
+scipy==1.17.1
+scikit-learn==1.8.0
+lightgbm==4.6.0
+xgboost==3.2.0
+optuna==4.8.0
+cvxpy==1.9.1
+yfinance==1.4.1
+ccxt==4.5.56
+
+# AI
+anthropic==0.105.2
+
+# Cache / messaging
+redis==5.2.1
+
+# Utilities
+requests==2.34.2
