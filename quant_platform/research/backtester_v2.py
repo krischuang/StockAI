@@ -415,13 +415,15 @@ class BacktesterV2:
             total_cost_breakdown["market_impact"],
         )
 
+        positions_df = pd.DataFrame(all_trades) if all_trades else pd.DataFrame()
+
         return BacktestResult(
             strategy_name=strategy.name,
             params=strategy.get_parameters(),
             metrics=metrics,
             equity_curve=eq_series,
             drawdown_series=dd_stats.series,
-            positions=pd.DataFrame(),
+            positions=positions_df,
             trades=closed_trades,
             signals_log=signals_log,
             data_start=str(all_dates[0].date()),
@@ -429,49 +431,6 @@ class BacktesterV2:
             is_valid=is_valid,
             validation_notes=notes,
         )
-
-
-# ── Look-ahead bias detector ──────────────────────────────────────────────────
-
-def detect_lookahead(strategy_class: type) -> list[str]:
-    """
-    Static analysis of a strategy class for common look-ahead patterns.
-    Returns a list of warnings (empty = no issues found).
-
-    Checks for:
-      • Use of .shift(-N) with negative N (future data)
-      • .iloc[-N] on full dataset index
-      • pct_change() without a subsequent lag
-    """
-    import inspect
-    import ast
-
-    warnings_found: list[str] = []
-    try:
-        src = inspect.getsource(strategy_class)
-        tree = ast.parse(src)
-    except Exception:
-        return ["Could not parse source for look-ahead analysis"]
-
-    for node in ast.walk(tree):
-        # Check .shift(-N)
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "shift":
-                for arg in node.args:
-                    if isinstance(arg, ast.UnaryOp) and isinstance(arg.op, ast.USub):
-                        warnings_found.append(
-                            f"Potential look-ahead: .shift() with negative offset "
-                            f"at line {node.lineno}"
-                        )
-
-        # Check future-looking column names
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if "future" in node.value.lower() or "forward" in node.value.lower():
-                warnings_found.append(
-                    f"Suspicious column name '{node.value}' — may reference future data"
-                )
-
-    return warnings_found
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

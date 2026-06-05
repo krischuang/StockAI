@@ -51,7 +51,7 @@ def compute_metrics(equity_curve: List[dict], trades: list, risk_free_rate: floa
     win_rate = len(winning_trades) / num_trades if num_trades > 0 else 0.0
 
     avg_win = np.mean([t.pnl for t in winning_trades]) if winning_trades else 0.0
-    losing_trades = [t for t in trades if t.pnl <= 0]
+    losing_trades = [t for t in trades if t.pnl < 0]
     avg_loss = np.mean([t.pnl for t in losing_trades]) if losing_trades else 0.0
 
     return {
