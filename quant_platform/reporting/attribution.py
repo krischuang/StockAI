@@ -314,8 +314,8 @@ class AttributionEngine:
                     (start, end),
                 ).fetchall()
             return [dict(r) for r in rows]
-        except Exception:
-            # Fallback without JOIN
+        except Exception as exc:
+            logger.warning("Trade fetch with JOIN failed (%s), falling back to trades-only query", exc)
             with database._connect() as conn:
                 rows = conn.execute(
                     "SELECT * FROM trades WHERE DATE(executed_at) BETWEEN ? AND ? AND pnl IS NOT NULL",

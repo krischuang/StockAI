@@ -271,9 +271,28 @@ class MLModelRegistry:
         if drift_score > 0.25:
             return True, f"PSI drift score {drift_score:.3f} exceeds threshold 0.25"
 
-        # AUC degradation (compare to last version)
+        # AUC degradation (compare current version to the previous version)
         if active.get("status") == "degraded":
             return True, "Model marked as degraded"
+
+        try:
+            with database._connect() as conn:
+                rows = conn.execute(
+                    """SELECT val_auc FROM ml_model_versions
+                       WHERE model_name=? ORDER BY version DESC LIMIT 2""",
+                    (model_name,),
+                ).fetchall()
+            if len(rows) == 2:
+                current_auc = float(rows[0]["val_auc"] or 0)
+                previous_auc = float(rows[1]["val_auc"] or 0)
+                drop = previous_auc - current_auc
+                if drop > _auc_drop_threshold:
+                    return True, (
+                        f"AUC dropped {drop:.3f} (prev={previous_auc:.3f}, "
+                        f"current={current_auc:.3f}, threshold={_auc_drop_threshold})"
+                    )
+        except Exception as e:
+            logger.warning("AUC comparison query failed: %s", e)
 
         return False, "Model healthy"
 
