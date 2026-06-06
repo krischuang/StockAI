@@ -24,7 +24,7 @@ logging.basicConfig(
 logger = logging.getLogger("live_trader")
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Automated quant trading system")
     parser.add_argument("--dry-run", action="store_true", help="Generate signals but don't execute trades")
     parser.add_argument("--schedule", action="store_true", help="Run daily at configured time (blocking)")
@@ -45,7 +45,7 @@ def main() -> None:
             print("Portfolio reset.")
         else:
             print("Cancelled.")
-        return
+        return 0
 
     if args.status:
         from live_trader.data import fetch_universe
@@ -63,7 +63,7 @@ def main() -> None:
             print("  Open positions:")
             for sym, pos in s["open_positions"].items():
                 print(f"    {sym}: {pos}")
-        return
+        return 0
 
     if args.schedule:
         cfg = load_config()
@@ -83,6 +83,7 @@ def main() -> None:
 
     # Default: single run
     run_once(dry_run=args.dry_run)
+    return 0
 
 
 if __name__ == "__main__":

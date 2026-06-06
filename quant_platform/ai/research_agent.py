@@ -19,6 +19,7 @@ import textwrap
 from dataclasses import dataclass
 
 import anthropic
+from anthropic.types import TextBlock
 
 from ..research.strategy_lab import StrategyLab
 from ..strategies.base import BaseStrategy
@@ -137,7 +138,7 @@ class AIResearchAgent:
             max_tokens=512,
             messages=[{"role": "user", "content": prompt}],
         )
-        return message.content[0].text
+        return next((b.text for b in message.content if isinstance(b, TextBlock)), "")
 
     # ── Hypothesis generation ─────────────────────────────────────────────────
 
@@ -156,7 +157,7 @@ class AIResearchAgent:
                 system=_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": user_prompt}],
             )
-            text = message.content[0].text
+            text = next((b.text for b in message.content if isinstance(b, TextBlock)), "")
             # Extract JSON array from response
             start = text.find("[")
             end = text.rfind("]") + 1

@@ -12,7 +12,6 @@ from .data import fetch_universe
 from .execution.paper_broker import PaperBroker
 from .portfolio import Portfolio
 from .reporter import generate_report
-from . import cache as redis_cache
 from .risk import RiskManager
 from .strategies import REGISTRY
 

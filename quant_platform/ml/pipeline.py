@@ -22,6 +22,7 @@ import logging
 import pickle
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -59,7 +60,7 @@ class MLPipeline:
         self.label_days = self.cfg.get("label_forward_days", 5)
         self.threshold = self.cfg.get("prediction_threshold", 0.55)
         self.models_enabled = self.cfg.get("models", ["xgboost", "lightgbm", "random_forest"])
-        self._ensemble: list[tuple[str, object]] = []
+        self._ensemble: list[tuple[str, Any]] = []
         self._scaler: StandardScaler | None = None
 
     # ── Training ──────────────────────────────────────────────────────────────
