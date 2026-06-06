@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Area,
@@ -130,8 +131,6 @@ function StockTile({
   const borderCls = selected
     ? 'ring-1 ring-offset-0 bg-gray-800/60'
     : 'border-gray-800 hover:border-gray-600 bg-gray-900'
-
-  const ringStyle = selected ? { ringColor: color, borderColor: color } : {}
 
   return (
     <button
@@ -347,9 +346,11 @@ export default function StocksPage() {
       setPinnedSymbols(saved)
       saved.forEach((sym) => openSSE(sym))
     }
+    const esMap = esMapRef.current
+    const intervalRef = chartIntervalRef
     return () => {
-      Object.values(esMapRef.current).forEach((es) => es.close())
-      if (chartIntervalRef.current) clearInterval(chartIntervalRef.current)
+      Object.values(esMap).forEach((es) => es.close())
+      if (intervalRef.current) clearInterval(intervalRef.current)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -417,7 +418,7 @@ export default function StocksPage() {
   const toggleIndicator = (key: IndicatorKey) =>
     setActiveIndicators((prev) => {
       const next = new Set(prev)
-      next.has(key) ? next.delete(key) : next.add(key)
+      if (next.has(key)) { next.delete(key) } else { next.add(key) }
       return next
     })
 
@@ -427,9 +428,9 @@ export default function StocksPage() {
 
       {/* ── Header ── */}
       <div className="flex items-center gap-3">
-        <a href="/" className="text-gray-500 hover:text-white text-sm transition-colors">
+        <Link href="/" className="text-gray-500 hover:text-white text-sm transition-colors">
           ← Dashboard
-        </a>
+        </Link>
         <span className="text-gray-700">|</span>
         <h1 className="text-xl font-bold text-white">Watchlist</h1>
       </div>
