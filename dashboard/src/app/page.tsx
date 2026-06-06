@@ -247,6 +247,12 @@ export default function Dashboard() {
           >
             Stock Lookup →
           </a>
+          <a
+            href="/backtest"
+            className="text-gray-500 hover:text-white text-xs border border-gray-800 hover:border-gray-600 rounded-lg px-3 py-1.5 transition-colors hidden sm:block"
+          >
+            Backtest →
+          </a>
         </div>
         <div className="flex items-center gap-4 text-sm">
           {isLive && (
