@@ -36,7 +36,7 @@ A professional quantitative investment platform built for systematic strategy re
 | `quant_platform/` | Institutional quant platform — research, risk, execution |
 | `live_trader/` | Daily automated trading bot (paper & live) |
 | `backtesting_engine/` | Lightweight offline backtester with CSV data |
-| `dashboard/` | Next.js web UI for live monitoring |
+| `dashboard/` | Next.js web UI for live monitoring and research |
 
 ---
 
@@ -49,7 +49,8 @@ The core of the system. Structured in layers so every component has a single res
 ```
 quant_platform/
 ├── core/
-│   └── database.py              SQLite persistence (all platform state)
+│   ├── database.py              SQLite persistence (all platform state)
+│   └── cache.py                 In-memory price/data cache
 │
 ├── strategies/
 │   ├── base.py                  BaseStrategy ABC, Signal, ParameterSpace
@@ -58,12 +59,10 @@ quant_platform/
 │
 ├── research/                    ── Strategy Research ──
 │   ├── metrics.py               CAGR, Sharpe, Sortino, Calmar, MaxDD, WinRate, PF, Expectancy
-│   ├── backtester.py            Event-driven backtester (v1, simple slippage)
-│   ├── backtester_v2.py         Institutional backtester (market impact, ADV, partial fills)
+│   ├── backtester.py            Event-driven backtester (slippage + commission)
 │   ├── walk_forward.py          Walk-forward optimisation (IS/OOS rolling windows)
 │   ├── monte_carlo.py           Bootstrap Monte Carlo (10k paths, ruin probability)
 │   ├── optimizer.py             Bayesian parameter search (Optuna)
-│   ├── alpha_validator.py       Statistical significance, regime analysis, decay detection
 │   └── strategy_lab.py          Full research pipeline orchestrator
 │
 ├── governance/                  ── Strategy Lifecycle ──
@@ -77,29 +76,22 @@ quant_platform/
 │   └── constructor.py           Equal Weight, Risk Parity, Vol-Target, Kelly, MVO
 │
 ├── risk/
-│   ├── engine.py                VaR (95/99%), CVaR, stress tests, sector exposure
-│   ├── loss_limits.py           Daily/weekly/monthly PnL limits with auto-actions
-│   └── emergency.py             Global kill switch, strategy kill, emergency liquidation
+│   └── engine.py                VaR (95/99%), CVaR, stress tests, sector exposure
 │
 ├── ml/
 │   ├── features.py              10 price/volume/momentum features
-│   ├── pipeline.py              XGBoost + LightGBM + RF ensemble, walk-forward training
-│   └── governance.py            Model versioning, PSI drift detection, retraining schedule
+│   └── pipeline.py              XGBoost + LightGBM + RF ensemble, walk-forward training
 │
 ├── ai/
 │   └── research_agent.py        Claude-powered strategy hypothesis generation and evaluation
 │
 ├── execution/
-│   ├── brokers/base.py          Abstract broker interface
-│   ├── brokers/paper.py         Full paper broker (slippage, commission, fills)
-│   ├── order_manager.py         OMS: submit, reconcile, deduplicate, fill history
-│   └── position_sizer.py        Signal confidence × Kelly fraction sizing
-│
-├── reporting/
-│   └── attribution.py           Strategy / asset / sector PnL attribution, monthly reports
+│   └── brokers/
+│       ├── base.py              Abstract broker interface
+│       └── paper.py             Full paper broker (slippage, commission, fills)
 │
 ├── api/
-│   └── main.py                  FastAPI backend (15 endpoints for the dashboard)
+│   └── main.py                  FastAPI backend (17 endpoints for the dashboard)
 │
 └── config.yaml                  Single config for all modules
 ```
@@ -118,6 +110,27 @@ pip install -r quant_platform/requirements.txt
 uvicorn quant_platform.api.main:app --reload --port 8000
 ```
 
+### API Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/status` | Platform health + last run info |
+| GET | `/api/portfolio` | Current NAV, positions, equity history |
+| GET | `/api/portfolio/history` | Daily NAV history for charting |
+| GET | `/api/risk` | Latest risk report |
+| GET | `/api/risk/history` | Risk metrics over time |
+| GET | `/api/research` | All backtest runs summary |
+| GET | `/api/research/{id}` | Single backtest detail |
+| POST | `/api/research/run` | Trigger a new backtest |
+| GET | `/api/research/wfo` | Walk-forward results list |
+| GET | `/api/factors` | Latest factor scores and rankings |
+| GET | `/api/factors/history` | Factor score history |
+| GET | `/api/signals` | Recent signals |
+| GET | `/api/trades` | Trade journal |
+| POST | `/api/ml/train` | Trigger ML model training |
+| GET | `/api/ml/predictions` | Latest ML predictions |
+| POST | `/api/ai/discover` | Trigger AI strategy discovery session |
+
 ---
 
 ## Strategy Lifecycle
@@ -128,7 +141,7 @@ Every strategy must pass through formal stage gates before touching real capital
 Research
    │  promote_to_backtesting()
    ▼
-Backtesting ── Strategy Lab: baseline + WFO + Monte Carlo + Alpha Validation
+Backtesting ── Strategy Lab: baseline + WFO + Monte Carlo
    │  evaluate_backtest()  ──  requires OOS Sharpe ≥ 0.5, MaxDD ≤ 20%, ≥ 50 trades
    ▼
 Paper Trading ── Live paper broker, minimum 21 trading days
@@ -185,97 +198,25 @@ results = lab.run_full_pipeline(
 # results["overall_verdict"] → "APPROVED" or "REJECTED"
 ```
 
-### Alpha Validation
-
-```python
-from quant_platform.research.alpha_validator import AlphaValidator
-
-validator = AlphaValidator()
-report = validator.validate(equity_series, strategy_id="strat-001")
-report.print_report()
-# → t-test p-value, bootstrap Sharpe CI, Information Ratio,
-#   regime performance (bull/bear/sideways), CUSUM decay alert,
-#   recommendation: CONTINUE | WATCH | REDUCE | PAUSE | RETIRE
-```
-
-### Institutional Backtester (v2)
-
-Adds realistic execution on top of the base backtester:
-
-| Feature | Detail |
-|---------|--------|
-| Market impact | √(participation rate) × daily vol × impact factor |
-| ADV constraint | Max 10% of average daily volume per order |
-| Partial fills | Fill only what liquidity allows |
-| Bid/ask spread | 0.02–0.10% based on price tier |
-| Gap risk | 0.5% daily probability of ±5% overnight shock |
-| Look-ahead detection | Static AST analysis of strategy source |
-| Assumptions report | Printed before every backtest |
-
-```python
-from quant_platform.research.backtester_v2 import BacktesterV2, ExecutionConfig
-
-bt = BacktesterV2(
-    starting_capital=100_000,
-    execution=ExecutionConfig(
-        market_impact_factor=0.10,
-        max_adv_participation=0.10,
-        gap_risk_enabled=True,
-    ),
-)
-result = bt.run(strategy, data)
-```
-
 ---
 
 ## Risk Management
 
-### Portfolio loss limits
+The risk engine computes portfolio-level metrics on each cycle:
 
-Automatic actions trigger when PnL crosses thresholds:
-
-| Window | Warn | Reduce (−50% alloc) | Halt |
-|--------|------|---------------------|------|
-| Daily | −1% | −2% | −3% |
-| Weekly | −2% | −4% | −6% |
-| Monthly | −4% | −8% | −12% |
-
-```python
-from quant_platform.risk.loss_limits import LossLimitManager
-
-lm = LossLimitManager(config)
-result = lm.check(portfolio_nav_series)
-
-if not result.trading_allowed:
-    # Halt — do not submit any orders
-    pass
-elif result.recommended_allocation_scale < 1.0:
-    # Reduce all positions proportionally
-    pass
-```
-
-### Emergency controls
+| Metric | Detail |
+|--------|--------|
+| VaR (95% / 99%) | Historical value-at-risk |
+| CVaR | Conditional value-at-risk (expected shortfall) |
+| Stress tests | Scenario shocks applied to current positions |
+| Sector exposure | Concentration limits by sector |
 
 ```python
-from quant_platform.risk.emergency import EmergencyController
+from quant_platform.risk.engine import RiskEngine
 
-ec = EmergencyController(config)
-
-# Check before every order
-if not ec.is_trading_allowed(strategy_id="strat-001"):
-    return
-
-# On breach — stop everything
-ec.activate_global_kill("Monthly loss limit breached")
-
-# Flatten all positions immediately
-ec.emergency_liquidate(broker, positions, prices)
-
-# Kill a single strategy, keep others running
-ec.kill_strategy("strat-001", reason="Drawdown > 20%")
+re = RiskEngine(config)
+report = re.compute(positions, returns_df)
 ```
-
-State survives process restarts — restored from the database on startup.
 
 ---
 
@@ -327,8 +268,6 @@ An ensemble of XGBoost, LightGBM, and Random Forest trained on 10 price/volume f
 
 **Output per symbol:** `prob_up`, `confidence`, `expected_return`, `model_agreement`
 
-**Governance:** PSI drift detection triggers automatic retraining when feature distributions shift. Every model version is stored with its validation AUC, feature importance, and drift score.
-
 ---
 
 ## AI Strategy Discovery
@@ -345,21 +284,6 @@ results = agent.discover(symbols, market_context="High inflation environment", d
 
 ---
 
-## Performance Attribution
-
-Monthly reports decompose PnL by strategy, asset, and sector.
-
-```python
-from quant_platform.reporting.attribution import AttributionEngine
-
-ae = AttributionEngine()
-report = ae.generate_current_month()
-report.print_report()
-# → Strategy attribution, sector breakdown, top 5 contributors/detractors
-```
-
----
-
 ## Live Trader
 
 A standalone daily trading bot that runs independently of the quant platform.
@@ -369,13 +293,20 @@ live_trader/
 ├── config.yaml          Universe, strategy, and risk settings
 ├── main.py              CLI entry point
 ├── runner.py            Daily cycle: fetch → signal → risk → execute → report
-├── strategies/          MA Crossover, RSI, Momentum
-├── risk.py              Stop-loss, take-profit, drawdown halt
+├── cache.py             Intraday price cache
+├── strategies/
+│   ├── base.py
+│   ├── ma_crossover.py
+│   ├── momentum.py
+│   └── rsi_mean_reversion.py
+├── risk/
+│   └── manager.py       Stop-loss, take-profit, drawdown halt
 ├── portfolio.py         JSON-backed portfolio state
+├── data/
+│   └── fetcher.py       yfinance + ccxt data fetcher
 ├── execution/
 │   ├── paper_broker.py  Simulated fills
 │   └── alpaca_broker.py Alpaca live trading stub
-├── data.py              yfinance + ccxt data fetcher
 ├── reporter.py          Console + JSON daily report
 ├── state/               Auto-created portfolio state
 └── reports/             Auto-created daily reports
@@ -466,17 +397,20 @@ python main.py --short 5 --long 20 --capital 50000
 
 ## Dashboard
 
-A Next.js web UI that reads live portfolio state and daily reports from the live trader.
+A Next.js web UI with three pages — live portfolio monitoring, a stocks watchlist, and a quant research/backtesting lab.
 
 ```
 dashboard/
 ├── src/app/
-│   ├── page.tsx                 Dashboard UI (dark theme, auto-refresh)
+│   ├── page.tsx                 Portfolio dashboard (dark theme, auto-refresh)
+│   ├── stocks/page.tsx          Stocks watchlist with real-time prices and indicators
+│   ├── backtest/page.tsx        Quant research backtesting lab
 │   ├── layout.tsx
 │   ├── globals.css
 │   └── api/
 │       ├── portfolio/route.ts   Reads live_trader/state/portfolio.json
-│       └── reports/route.ts     Reads live_trader/reports/*.json
+│       ├── reports/route.ts     Reads live_trader/reports/*.json
+│       └── prices/route.ts      Live price feed (proxies yfinance via backend)
 ├── package.json
 ├── tailwind.config.ts
 └── next.config.ts
@@ -490,7 +424,9 @@ npm install
 npm run dev          # http://localhost:3000
 ```
 
-### Panels
+### Pages
+
+#### Portfolio Dashboard (`/`)
 
 | Panel | Content |
 |-------|---------|
@@ -503,20 +439,45 @@ npm run dev          # http://localhost:3000
 
 Auto-refreshes every 30 seconds.
 
+#### Stocks Watchlist (`/stocks`)
+
+Real-time price ticker with pinnable symbols. For each stock:
+- Live price, change, and change % with colour coding
+- Sparkline (intraday price mini-chart)
+- Detailed price chart with selectable overlays: SMA 20, SMA 50, EMA 9, VWAP
+
+#### Quant Research (`/backtest`)
+
+Full browser-based backtesting lab. Supports 10 built-in strategies and 7 analysis modes:
+
+**Strategies:** MA Crossover · RSI Mean Reversion · Bollinger Bands · Momentum · Turtle Trading · Donchian Channel · Supertrend · Connors RSI · VWAP Reversion · ATR Breakout
+
+**Modes:**
+
+| Mode | Description |
+|------|-------------|
+| Single | Backtest one strategy on one symbol; shows equity curve, price series with indicators, and full trade list |
+| Compare | Rank all strategies on a symbol by Sharpe, Sortino, Calmar, CAGR, Profit Factor, or custom |
+| Walk-Forward | Rolling IS/OOS windows with per-fold metrics and aggregate statistics |
+| Portfolio | Multi-asset portfolio backtest (Dual Momentum or Risk Parity) |
+| Auto | Automated parameter sweep across the strategy grid |
+| Rotation | Sector rotation with configurable lookback |
+| Monte Carlo | Bootstrap simulation with confidence bands |
+
 ---
 
 ## Design Principles
 
 | Principle | Implementation |
 |-----------|---------------|
-| No look-ahead bias | Backtester slices `data[:t]` before each signal call; static AST detector on strategy code |
+| No look-ahead bias | Backtester slices `data[:t]` before each signal call |
 | Anti-overfitting | Walk-forward requires OOS Sharpe ≥ 50% of IS Sharpe |
 | Risk-adjusted returns | Sharpe / Sortino / Calmar are primary metrics — win rate is not |
 | Fractional Kelly | 25% of full Kelly to prevent Kelly ruin |
-| Risk-first halting | Hard halt on drawdown, loss limit breach, and sector concentration |
+| Risk-first halting | Hard halt on drawdown and loss limit breach |
 | Statistical rigor | t-test + bootstrap CI before any strategy is promoted |
 | Broker-agnostic | All brokers implement `BaseBroker` — swap with one config line |
-| Audit trail | Every state change, kill switch, and limit breach is logged to SQLite |
+| Audit trail | Every state change and limit breach is logged to SQLite |
 
 ---
 
