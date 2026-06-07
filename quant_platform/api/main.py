@@ -46,6 +46,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ..core import cache, database
+from .alpha_gen_router import alpha_gen_router
+from .crypto_router import crypto_router
+from .paper_router import paper_router, scanner_router
+from .quant_router import quant_router
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(paper_router)
+app.include_router(scanner_router)
+app.include_router(crypto_router)
+app.include_router(quant_router)
+app.include_router(alpha_gen_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
@@ -350,17 +360,17 @@ def trigger_ai_discovery(req: AIDiscoverRequest):
 # ── Live Trader ───────────────────────────────────────────────────────────────
 
 _trader_lock = asyncio.Lock()
+_last_run: dict = {"status": "never", "output": "", "error": "", "finished_at": None}
 
 
-@app.post("/api/trader/run")
-async def run_trader():
-    if _trader_lock.locked():
-        raise HTTPException(status_code=409, detail="A trader run is already in progress")
+async def _trader_background_task() -> None:
+    """Run the live trader subprocess in the background, holding the lock."""
+    global _last_run
+    project_root = Path(__file__).parent.parent.parent
+    venv_python = project_root / ".venv" / "bin" / "python3"
+    executable = str(venv_python) if venv_python.exists() else sys.executable
     async with _trader_lock:
-        project_root = Path(__file__).parent.parent.parent
-        # Prefer the venv Python so live_trader deps are always available
-        venv_python = project_root / ".venv" / "bin" / "python3"
-        executable = str(venv_python) if venv_python.exists() else sys.executable
+        _last_run = {"status": "running", "output": "", "error": "", "finished_at": None}
         try:
             proc = await asyncio.create_subprocess_exec(
                 executable, "-m", "live_trader.main",
@@ -372,20 +382,48 @@ async def run_trader():
                 stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=300)
             except TimeoutError:
                 proc.kill()
-                raise HTTPException(status_code=504, detail="Trader run timed out after 5 minutes") from None
+                _last_run = {
+                    "status": "error",
+                    "output": "",
+                    "error": "Trader run timed out after 5 minutes",
+                    "finished_at": datetime.utcnow().isoformat(),
+                }
+                return
             output = stdout.decode(errors="replace")
             if proc.returncode != 0:
-                raise HTTPException(status_code=500, detail=output[-3000:])
-            return {"status": "ok", "output": output[-3000:]}
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=traceback.format_exc()) from e
+                _last_run = {
+                    "status": "error",
+                    "output": output[-4000:],
+                    "error": f"Process exited with code {proc.returncode}",
+                    "finished_at": datetime.utcnow().isoformat(),
+                }
+            else:
+                _last_run = {
+                    "status": "ok",
+                    "output": output[-4000:],
+                    "error": "",
+                    "finished_at": datetime.utcnow().isoformat(),
+                }
+        except Exception:
+            _last_run = {
+                "status": "error",
+                "output": "",
+                "error": traceback.format_exc(),
+                "finished_at": datetime.utcnow().isoformat(),
+            }
+
+
+@app.post("/api/trader/run")
+async def run_trader():
+    if _trader_lock.locked():
+        raise HTTPException(status_code=409, detail="A trader run is already in progress")
+    asyncio.create_task(_trader_background_task())
+    return {"status": "started", "message": "Trader run started in background"}
 
 
 @app.get("/api/trader/status")
 async def trader_status():
-    return {"running": _trader_lock.locked()}
+    return {"running": _trader_lock.locked(), "last_run": _last_run}
 
 
 # ── Backtest helpers ──────────────────────────────────────────────────────────
