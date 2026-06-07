@@ -19,6 +19,8 @@ def init(path: str | Path) -> None:
     with _connect() as conn:
         _create_schema(conn)
         _upgrade_schema(conn)
+        _upgrade_schema_v2(conn)
+        _upgrade_schema_v3(conn)
 
 
 @contextmanager
@@ -146,13 +148,100 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _upgrade_schema_v3(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS alpha_gen_jobs (
+            id              TEXT PRIMARY KEY,
+            status          TEXT NOT NULL DEFAULT 'running',
+            universe        TEXT NOT NULL,
+            n_alphas        INTEGER NOT NULL,
+            n_generated     INTEGER NOT NULL DEFAULT 0,
+            n_accepted      INTEGER NOT NULL DEFAULT 0,
+            started_at      TEXT NOT NULL,
+            completed_at    TEXT,
+            error           TEXT,
+            params          TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS alpha_candidates (
+            id              TEXT PRIMARY KEY,
+            job_id          TEXT,
+            formula_str     TEXT NOT NULL,
+            complexity      INTEGER NOT NULL DEFAULT 1,
+            depth           INTEGER NOT NULL DEFAULT 0,
+            universe        TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'generated',
+            quality_score   REAL,
+            warnings        TEXT,
+            error           TEXT,
+            generated_at    TEXT NOT NULL,
+            backtested_at   TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_alpha_formula ON alpha_candidates(formula_str, universe);
+
+        CREATE TABLE IF NOT EXISTS alpha_backtest_results (
+            alpha_id           TEXT PRIMARY KEY,
+            cagr               REAL,
+            sharpe_ratio       REAL,
+            sortino_ratio      REAL,
+            max_drawdown_pct   REAL,
+            win_rate           REAL,
+            annual_volatility  REAL,
+            avg_turnover       REAL,
+            annual_turnover    REAL,
+            stability_score    REAL,
+            total_return       REAL,
+            n_rebalances       INTEGER,
+            n_days             INTEGER,
+            equity_curve       TEXT,
+            dates              TEXT,
+            yearly_returns     TEXT,
+            monthly_returns    TEXT,
+            is_sharpe          REAL,
+            oos_sharpe         REAL,
+            is_cagr            REAL,
+            oos_cagr           REAL,
+            top_holdings       TEXT,
+            top_n              INTEGER,
+            rebalance_freq     TEXT
+        );
+    """)
+
+
+def _upgrade_schema_v2(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS strategy_lifecycle_history (
+            id              TEXT PRIMARY KEY,
+            strategy_id     TEXT NOT NULL,
+            from_status     TEXT NOT NULL,
+            to_status       TEXT NOT NULL,
+            reason          TEXT,
+            transitioned_by TEXT NOT NULL DEFAULT 'system',
+            transitioned_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lchistory_strategy
+            ON strategy_lifecycle_history(strategy_id, transitioned_at);
+    """)
+
+
 # ── Strategies ────────────────────────────────────────────────────────────────
 
 def upsert_strategy(name: str, strategy_type: str, parameters: dict, status: str = "research") -> str:
+    # Deduplicate alpha-promoted strategies by their source alpha_id
+    alpha_id = parameters.get("alpha_id") if isinstance(parameters, dict) else None
+    if alpha_id:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM strategies WHERE type=? AND json_extract(parameters,'$.alpha_id')=?",
+                (strategy_type, alpha_id),
+            ).fetchone()
+        if row:
+            return row["id"]
+
     sid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO strategies(id,name,type,parameters,created_at,status) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO strategies(id,name,type,parameters,created_at,status) VALUES(?,?,?,?,?,?)",
             (sid, name, strategy_type, json.dumps(parameters), datetime.utcnow().isoformat(), status),
         )
     return sid
@@ -459,6 +548,79 @@ def _upgrade_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_lifecycle_status ON strategy_lifecycle(status);
         CREATE INDEX IF NOT EXISTS idx_daily_pnl_date  ON strategy_daily_pnl(date);
         CREATE INDEX IF NOT EXISTS idx_paper_runs      ON paper_trading_runs(strategy_id, status);
+
+        CREATE TABLE IF NOT EXISTS paper_sessions (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL,
+            strategy_name    TEXT NOT NULL,
+            universe         TEXT NOT NULL,
+            starting_capital REAL NOT NULL DEFAULT 1000.0,
+            currency         TEXT NOT NULL DEFAULT 'AUD',
+            commission_rate  REAL NOT NULL DEFAULT 0.001,
+            status           TEXT NOT NULL DEFAULT 'active',
+            created_at       TEXT NOT NULL,
+            closed_at        TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_positions (
+            session_id  TEXT NOT NULL,
+            symbol      TEXT NOT NULL,
+            shares      REAL NOT NULL DEFAULT 0.0,
+            avg_cost    REAL NOT NULL DEFAULT 0.0,
+            opened_at   TEXT NOT NULL,
+            PRIMARY KEY (session_id, symbol)
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trades_log (
+            id          TEXT PRIMARY KEY,
+            session_id  TEXT NOT NULL,
+            symbol      TEXT NOT NULL,
+            action      TEXT NOT NULL,
+            shares      REAL NOT NULL,
+            price       REAL NOT NULL,
+            commission  REAL NOT NULL DEFAULT 0.0,
+            pnl         REAL,
+            reason      TEXT,
+            executed_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_equity_history (
+            session_id      TEXT NOT NULL,
+            date            TEXT NOT NULL,
+            equity          REAL NOT NULL,
+            cash            REAL NOT NULL,
+            num_positions   INTEGER NOT NULL DEFAULT 0,
+            unrealized_pnl  REAL NOT NULL DEFAULT 0.0,
+            realized_pnl    REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (session_id, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS scanner_runs (
+            id                   TEXT PRIMARY KEY,
+            universe_name        TEXT NOT NULL,
+            top_n                INTEGER NOT NULL,
+            num_symbols_scanned  INTEGER NOT NULL DEFAULT 0,
+            run_at               TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS scanner_rankings (
+            run_id          TEXT NOT NULL,
+            rank            INTEGER NOT NULL,
+            symbol          TEXT NOT NULL,
+            score           REAL NOT NULL,
+            momentum_score  REAL,
+            rs_score        REAL,
+            trend_score     REAL,
+            vol_score       REAL,
+            liquidity_score REAL,
+            reason          TEXT,
+            PRIMARY KEY (run_id, rank)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_paper_sessions_status   ON paper_sessions(status);
+        CREATE INDEX IF NOT EXISTS idx_paper_trades_session    ON paper_trades_log(session_id, executed_at);
+        CREATE INDEX IF NOT EXISTS idx_paper_equity_session    ON paper_equity_history(session_id, date);
+        CREATE INDEX IF NOT EXISTS idx_scanner_runs_at         ON scanner_runs(run_at);
     """)
 
 
@@ -685,6 +847,367 @@ def save_alpha_report(strategy_id: str, p_value: float, sharpe_ci: tuple,
              int(cusum_alert), recommendation, json.dumps(full_report)),
         )
     return rid
+
+
+# ── Paper trading sessions ────────────────────────────────────────────────────
+
+def create_paper_session(name: str, strategy_name: str, universe: list[str],
+                         starting_capital: float = 1000.0, currency: str = "AUD",
+                         commission_rate: float = 0.001) -> str:
+    sid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO paper_sessions
+               (id, name, strategy_name, universe, starting_capital, currency,
+                commission_rate, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+            (sid, name, strategy_name, json.dumps(universe), starting_capital,
+             currency, commission_rate, datetime.utcnow().isoformat()),
+        )
+    return sid
+
+
+def get_paper_session(session_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM paper_sessions WHERE id=?", (session_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def list_paper_sessions(status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM paper_sessions WHERE status=? ORDER BY created_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM paper_sessions ORDER BY created_at DESC"
+            ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def close_paper_session(session_id: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE paper_sessions SET status='closed', closed_at=? WHERE id=?",
+            (datetime.utcnow().isoformat(), session_id),
+        )
+
+
+def upsert_paper_position(session_id: str, symbol: str, shares: float,
+                          avg_cost: float, opened_at: str) -> None:
+    with _connect() as conn:
+        if shares < 1e-6:
+            conn.execute(
+                "DELETE FROM paper_positions WHERE session_id=? AND symbol=?",
+                (session_id, symbol),
+            )
+        else:
+            conn.execute(
+                """INSERT OR REPLACE INTO paper_positions
+                   (session_id, symbol, shares, avg_cost, opened_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (session_id, symbol, shares, avg_cost, opened_at),
+            )
+
+
+def get_paper_positions(session_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_positions WHERE session_id=?", (session_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def log_paper_trade(session_id: str, symbol: str, action: str, shares: float,
+                    price: float, commission: float, pnl: float | None = None,
+                    reason: str = "") -> str:
+    tid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO paper_trades_log
+               (id, session_id, symbol, action, shares, price, commission, pnl,
+                reason, executed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (tid, session_id, symbol, action, shares, price, commission, pnl,
+             reason, datetime.utcnow().isoformat()),
+        )
+    return tid
+
+
+def get_paper_trades(session_id: str, limit: int = 500) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM paper_trades_log WHERE session_id=?
+               ORDER BY executed_at DESC LIMIT ?""",
+            (session_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Strategy lifecycle history ────────────────────────────────────────────────
+
+def log_lifecycle_transition(strategy_id: str, from_status: str, to_status: str,
+                              reason: str = "", by: str = "system") -> None:
+    tid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO strategy_lifecycle_history
+               (id, strategy_id, from_status, to_status, reason, transitioned_by, transitioned_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (tid, strategy_id, from_status, to_status, reason, by,
+             datetime.utcnow().isoformat()),
+        )
+
+
+def get_recent_transitions(strategy_id: str | None = None, limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        if strategy_id:
+            rows = conn.execute(
+                """SELECT h.*, s.name AS strategy_name
+                   FROM strategy_lifecycle_history h
+                   LEFT JOIN strategies s ON s.id = h.strategy_id
+                   WHERE h.strategy_id = ? ORDER BY h.transitioned_at DESC LIMIT ?""",
+                (strategy_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT h.*, s.name AS strategy_name
+                   FROM strategy_lifecycle_history h
+                   LEFT JOIN strategies s ON s.id = h.strategy_id
+                   ORDER BY h.transitioned_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_strategy_status(strategy_id: str, status: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE strategies SET status=? WHERE id=?", (status, strategy_id))
+
+
+def save_paper_equity(session_id: str, date: str, equity: float, cash: float,
+                      num_positions: int, unrealized_pnl: float,
+                      realized_pnl: float) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO paper_equity_history
+               (session_id, date, equity, cash, num_positions,
+                unrealized_pnl, realized_pnl)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, date, equity, cash, num_positions,
+             unrealized_pnl, realized_pnl),
+        )
+
+
+def get_paper_equity_history(session_id: str, days: int = 365) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM paper_equity_history WHERE session_id=?
+               ORDER BY date ASC LIMIT ?""",
+            (session_id, days),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Scanner ────────────────────────────────────────────────────────────────────
+
+def create_scanner_run(universe_name: str, top_n: int,
+                       num_symbols_scanned: int) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO scanner_runs
+               (id, universe_name, top_n, num_symbols_scanned, run_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (rid, universe_name, top_n, num_symbols_scanned,
+             datetime.utcnow().isoformat()),
+        )
+    return rid
+
+
+def save_scanner_rankings(run_id: str, rankings: list[dict]) -> None:
+    with _connect() as conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO scanner_rankings
+               (run_id, rank, symbol, score, momentum_score, rs_score,
+                trend_score, vol_score, liquidity_score, reason)
+               VALUES (:run_id, :rank, :symbol, :score, :momentum_score,
+                       :rs_score, :trend_score, :vol_score, :liquidity_score,
+                       :reason)""",
+            [{**r, "run_id": run_id} for r in rankings],
+        )
+
+
+def get_latest_scanner_run() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM scanner_runs ORDER BY run_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_scanner_rankings(run_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM scanner_rankings WHERE run_id=? ORDER BY rank",
+            (run_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ── Alpha Generator ───────────────────────────────────────────────────────────
+
+def create_alpha_job(universe: str, n_alphas: int, params: dict) -> str:
+    jid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO alpha_gen_jobs
+               (id, status, universe, n_alphas, started_at, params)
+               VALUES (?, 'running', ?, ?, ?, ?)""",
+            (jid, universe, n_alphas, datetime.utcnow().isoformat(), json.dumps(params)),
+        )
+    return jid
+
+
+def update_alpha_job(job_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(
+            f"UPDATE alpha_gen_jobs SET {set_clause} WHERE id=?",
+            list(fields.values()) + [job_id],
+        )
+
+
+def get_alpha_job(job_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM alpha_gen_jobs WHERE id=?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_alpha_candidate(job_id: str | None, formula_str: str, complexity: int, depth: int,
+                         universe: str, quality_score: float | None = None,
+                         warnings: list[str] | None = None, error: str | None = None) -> str:
+    aid = str(uuid.uuid4())
+    with _connect() as conn:
+        try:
+            conn.execute(
+                """INSERT INTO alpha_candidates
+                   (id, job_id, formula_str, complexity, depth, universe, quality_score,
+                    warnings, error, generated_at, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (aid, job_id, formula_str, complexity, depth, universe, quality_score,
+                 json.dumps(warnings or []), error, datetime.utcnow().isoformat(),
+                 "backtested" if quality_score is not None else "generated"),
+            )
+        except Exception:
+            # Formula already exists — return existing id
+            row = conn.execute(
+                "SELECT id FROM alpha_candidates WHERE formula_str=? AND universe=?",
+                (formula_str, universe),
+            ).fetchone()
+            return row["id"] if row else aid
+    return aid
+
+
+def save_alpha_backtest(alpha_id: str, result_dict: dict) -> None:
+    m = result_dict.get("metrics", {})
+    is_m = result_dict.get("is_metrics", {})
+    oos_m = result_dict.get("oos_metrics", {})
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO alpha_backtest_results
+               (alpha_id, cagr, sharpe_ratio, sortino_ratio, max_drawdown_pct,
+                win_rate, annual_volatility, avg_turnover, annual_turnover,
+                stability_score, total_return, n_rebalances, n_days,
+                equity_curve, dates, yearly_returns, monthly_returns,
+                is_sharpe, oos_sharpe, is_cagr, oos_cagr, top_holdings,
+                top_n, rebalance_freq)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (alpha_id,
+             m.get("cagr"), m.get("sharpe_ratio"), m.get("sortino_ratio"),
+             m.get("max_drawdown_pct"), m.get("win_rate"), m.get("annual_volatility"),
+             m.get("avg_turnover"), m.get("annual_turnover"), m.get("stability_score"),
+             m.get("total_return"), m.get("n_rebalances"), m.get("n_days"),
+             json.dumps(result_dict.get("equity_curve", [])),
+             json.dumps(result_dict.get("dates", [])),
+             json.dumps(result_dict.get("yearly_returns", {})),
+             json.dumps(result_dict.get("monthly_returns", {})),
+             is_m.get("sharpe_ratio"), oos_m.get("sharpe_ratio"),
+             is_m.get("cagr"), oos_m.get("cagr"),
+             json.dumps(result_dict.get("top_holdings", [])),
+             result_dict.get("top_n", 10),
+             result_dict.get("rebalance_freq", "W")),
+        )
+        conn.execute(
+            "UPDATE alpha_candidates SET status='backtested', backtested_at=? WHERE id=?",
+            (datetime.utcnow().isoformat(), alpha_id),
+        )
+
+
+def get_alpha_candidates(universe: str | None = None, status: str | None = None,
+                         limit: int = 200) -> list[dict]:
+    with _connect() as conn:
+        conditions, params = [], []
+        if universe:
+            conditions.append("c.universe=?"); params.append(universe)
+        if status:
+            conditions.append("c.status=?"); params.append(status)
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = conn.execute(
+            f"""SELECT c.*, b.cagr, b.sharpe_ratio, b.sortino_ratio, b.max_drawdown_pct,
+                       b.win_rate, b.annual_volatility, b.annual_turnover,
+                       b.stability_score, b.is_sharpe, b.oos_sharpe, b.is_cagr, b.oos_cagr,
+                       b.n_rebalances, b.top_n, b.rebalance_freq
+                FROM alpha_candidates c
+                LEFT JOIN alpha_backtest_results b ON b.alpha_id = c.id
+                {where}
+                ORDER BY c.quality_score DESC NULLS LAST
+                LIMIT ?""",
+            params + [limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_alpha_candidate(alpha_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            """SELECT c.*, b.*
+               FROM alpha_candidates c
+               LEFT JOIN alpha_backtest_results b ON b.alpha_id = c.id
+               WHERE c.id=?""",
+            (alpha_id,),
+        ).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    for k in ("equity_curve", "dates", "yearly_returns", "monthly_returns", "top_holdings"):
+        if isinstance(d.get(k), str):
+            try:
+                d[k] = json.loads(d[k])
+            except Exception:
+                pass
+    return d
+
+
+def update_alpha_status(alpha_id: str, status: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE alpha_candidates SET status=? WHERE id=?", (status, alpha_id)
+        )
+
+
+def get_alpha_formula_strings(universe: str) -> list[str]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT formula_str FROM alpha_candidates WHERE universe=?", (universe,)
+        ).fetchall()
+    return [r["formula_str"] for r in rows]
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
