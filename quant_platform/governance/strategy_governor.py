@@ -127,6 +127,13 @@ class StrategyGovernor:
             min_sharpe=cfg.min_sharpe,
             max_consecutive_losses=cfg.max_consecutive_losses,
         )
+        database.log_lifecycle_transition(
+            strategy_id=strategy_id,
+            from_status="",
+            to_status=StrategyStatus.RESEARCH.value,
+            reason="Promoted from Alpha Generator",
+            by="alpha_gen",
+        )
         logger.info("Registered strategy %s (%s)", name, strategy_id)
         return self._load_state(strategy_id)
 
@@ -159,6 +166,14 @@ class StrategyGovernor:
             updates["retired_at"] = datetime.utcnow().isoformat()
 
         database.upsert_lifecycle(strategy_id, **updates)
+        database.log_lifecycle_transition(
+            strategy_id=strategy_id,
+            from_status=current.value,
+            to_status=to_status.value,
+            reason=reason,
+            by=by,
+        )
+        database.update_strategy_status(strategy_id, to_status.value)
         logger.info("Strategy %s: %s → %s  (%s, by=%s)",
                     strategy_id, current.value, to_status.value, reason, by)
         return self._load_state(strategy_id)
