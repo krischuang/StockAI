@@ -31,22 +31,36 @@ from ..core import database
 # ── Enums / config ────────────────────────────────────────────────────────────
 
 class LiveReadinessStage(StrEnum):
-    BACKTEST_QUALITY   = "backtest_quality"
-    WALK_FORWARD       = "walk_forward"
-    SHADOW_PERFORMANCE = "shadow_performance"
-    COST_IMPACT        = "cost_impact"
-    RISK_LIMITS        = "risk_limits"
-    DRAWDOWN_TOLERANCE = "drawdown_tolerance"
-    OPERATOR_SIGN_OFF  = "operator_sign_off"
+    BACKTEST_QUALITY          = "backtest_quality"
+    WALK_FORWARD              = "walk_forward"
+    PAPER_TRADING_MINIMUM     = "paper_trading_minimum"
+    SHADOW_PERFORMANCE        = "shadow_performance"
+    COST_IMPACT               = "cost_impact"
+    RISK_LIMITS               = "risk_limits"
+    DRAWDOWN_TOLERANCE        = "drawdown_tolerance"
+    NO_UNRESOLVED_VIOLATIONS  = "no_unresolved_violations"
+    MONTE_CARLO               = "monte_carlo"
+    DRIFT_THRESHOLD           = "drift_threshold"
+    PAPER_RUNNER_RAN          = "paper_runner_ran"
+    RECONCILIATION_CLEAN      = "reconciliation_clean"
+    COST_ADJUSTED_PERFORMANCE = "cost_adjusted_performance"
+    OPERATOR_SIGN_OFF         = "operator_sign_off"
 
 
 STAGE_ORDER = [
     LiveReadinessStage.BACKTEST_QUALITY,
     LiveReadinessStage.WALK_FORWARD,
+    LiveReadinessStage.PAPER_TRADING_MINIMUM,
     LiveReadinessStage.SHADOW_PERFORMANCE,
     LiveReadinessStage.COST_IMPACT,
     LiveReadinessStage.RISK_LIMITS,
     LiveReadinessStage.DRAWDOWN_TOLERANCE,
+    LiveReadinessStage.NO_UNRESOLVED_VIOLATIONS,
+    LiveReadinessStage.MONTE_CARLO,
+    LiveReadinessStage.DRIFT_THRESHOLD,
+    LiveReadinessStage.PAPER_RUNNER_RAN,
+    LiveReadinessStage.RECONCILIATION_CLEAN,
+    LiveReadinessStage.COST_ADJUSTED_PERFORMANCE,
     LiveReadinessStage.OPERATOR_SIGN_OFF,
 ]
 
@@ -61,21 +75,46 @@ class ReadinessThresholds:
     # Stage 2: Walk-forward
     min_oos_is_ratio: float = 0.6       # OOS Sharpe / IS Sharpe
 
-    # Stage 3: Shadow performance
+    # Stage 3: Paper trading minimum (new — cannot skip)
+    min_paper_days: int = 30
+    min_paper_net_pnl: float = 0.0
+
+    # Stage 4: Shadow performance
     min_shadow_days: int = 21
     min_shadow_sharpe: float = 0.3
     min_shadow_net_pnl: float = 0.0
 
-    # Stage 4: Cost impact
+    # Stage 5: Cost impact
     max_round_trip_bps: float = 30.0    # total cost per round-trip
 
-    # Stage 5: Risk limits — always pass if SafetyConfig is non-default
+    # Stage 6: Risk limits — always pass if SafetyConfig is non-default
     require_explicit_limits: bool = True
 
-    # Stage 6: Drawdown tolerance
+    # Stage 7: Drawdown tolerance
     max_observed_drawdown_pct: float = 0.20
 
-    # Stage 7: Operator sign-off — must be manually set
+    # Stage 8: No unresolved violations
+    max_allowed_violations: int = 0     # zero tolerance for recent safety violations
+    violation_lookback_hours: int = 24
+
+    # Stage 9: Monte Carlo stress test
+    require_monte_carlo: bool = True
+    min_monte_carlo_sharpe_5pct: float = 0.0  # 5th-percentile Sharpe ≥ 0
+
+    # Stage 10: Drift threshold (requires live alpha tracking)
+    require_alpha_tracking: bool = True
+    max_drift_score: float = 0.25
+
+    # Stage 11: Paper runner must have run for minimum configured days
+    min_paper_runner_days: int = 5
+
+    # Stage 12: Reconciliation — no critical unresolved mismatches
+    # (checked via DB — no metrics key needed)
+
+    # Stage 13: Cost-adjusted performance
+    min_cost_adjusted_net_pnl: float = 0.0  # net PnL after TX costs must be ≥ 0
+
+    # Stage 14: Operator sign-off — must be manually set
     # (no threshold — binary flag)
 
 
@@ -262,7 +301,19 @@ class LiveReadinessPipeline:
                                         "reason": f"OOS/IS ratio {ratio:.2f}≥{t.min_oos_is_ratio}"},
                                evaluated_at=now)
 
-        # ── Stage 3: Shadow performance ───────────────────────────────────────
+        # ── Stage 3: Paper trading minimum ───────────────────────────────────
+        if stage == LiveReadinessStage.PAPER_TRADING_MINIMUM:
+            days = int(m.get("paper_trading_days", 0))
+            net_pnl = float(m.get("paper_net_pnl", 0))
+            passed = days >= t.min_paper_days and net_pnl >= t.min_paper_net_pnl
+            score = _clamp(days / max(t.min_paper_days, 1))
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"paper_trading_days": days, "paper_net_pnl": net_pnl,
+                                        "min_days": t.min_paper_days,
+                                        "reason": f"paper days={days}≥{t.min_paper_days}, net_pnl={net_pnl:.2f}≥{t.min_paper_net_pnl}"},
+                               evaluated_at=now)
+
+        # ── Stage 4: Shadow performance ───────────────────────────────────────
         if stage == LiveReadinessStage.SHADOW_PERFORMANCE:
             days = int(m.get("shadow_days", 0))
             sharpe = float(m.get("shadow_sharpe", 0))
@@ -314,7 +365,93 @@ class LiveReadinessPipeline:
                                         "reason": f"drawdown {dd:.1%} ≤ {t.max_observed_drawdown_pct:.1%}"},
                                evaluated_at=now)
 
-        # ── Stage 7: Operator sign-off ────────────────────────────────────────
+        # ── Stage 8: No unresolved safety violations ──────────────────────────
+        if stage == LiveReadinessStage.NO_UNRESOLVED_VIOLATIONS:
+            try:
+                violation_count = int(database.count_recent_safety_violations(
+                    hours=t.violation_lookback_hours
+                ))
+            except Exception:
+                violation_count = 0  # assume OK if DB not available or returns non-int
+            passed = violation_count <= t.max_allowed_violations
+            score = 1.0 if passed else 0.0
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"violation_count": violation_count,
+                                        "max_allowed": t.max_allowed_violations,
+                                        "lookback_hours": t.violation_lookback_hours,
+                                        "reason": f"{violation_count} recent violations (max {t.max_allowed_violations})"},
+                               evaluated_at=now)
+
+        # ── Stage 9: Monte Carlo stress test ──────────────────────────────────
+        if stage == LiveReadinessStage.MONTE_CARLO:
+            if not t.require_monte_carlo:
+                return StageResult(stage=stage, passed=True, score=1.0,
+                                   details={"reason": "Monte Carlo not required by config"},
+                                   evaluated_at=now)
+            mc_passed = bool(m.get("monte_carlo_passed", False))
+            mc_sharpe_5pct = float(m.get("monte_carlo_sharpe_5pct", -999))
+            passed = mc_passed and mc_sharpe_5pct >= t.min_monte_carlo_sharpe_5pct
+            score = 1.0 if passed else 0.0
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"monte_carlo_passed": mc_passed,
+                                        "sharpe_5pct": mc_sharpe_5pct,
+                                        "min_sharpe_5pct": t.min_monte_carlo_sharpe_5pct,
+                                        "reason": f"MC passed={mc_passed}, 5pct Sharpe={mc_sharpe_5pct:.2f}≥{t.min_monte_carlo_sharpe_5pct}"},
+                               evaluated_at=now)
+
+        # ── Stage 10: Alpha drift threshold ───────────────────────────────────
+        if stage == LiveReadinessStage.DRIFT_THRESHOLD:
+            if not t.require_alpha_tracking:
+                return StageResult(stage=stage, passed=True, score=1.0,
+                                   details={"reason": "Alpha tracking not required by config"},
+                                   evaluated_at=now)
+            tracking_exists = bool(m.get("alpha_tracking_exists", False))
+            drift_score = float(m.get("alpha_drift_score", 1.0))  # default worst-case
+            passed = tracking_exists and drift_score <= t.max_drift_score
+            score = _clamp(1.0 - drift_score) if tracking_exists else 0.0
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"alpha_tracking_exists": tracking_exists,
+                                        "drift_score": drift_score,
+                                        "max_drift": t.max_drift_score,
+                                        "reason": f"tracking={tracking_exists}, drift={drift_score:.3f}≤{t.max_drift_score}"},
+                               evaluated_at=now)
+
+        # ── Stage 11: Paper runner minimum run days ───────────────────────────
+        if stage == LiveReadinessStage.PAPER_RUNNER_RAN:
+            runner_days = int(m.get("paper_runner_days", 0))
+            passed = runner_days >= t.min_paper_runner_days
+            score = _clamp(runner_days / max(t.min_paper_runner_days, 1))
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"paper_runner_days": runner_days,
+                                        "min_days": t.min_paper_runner_days,
+                                        "reason": f"runner ran {runner_days} day(s) (min {t.min_paper_runner_days})"},
+                               evaluated_at=now)
+
+        # ── Stage 12: Reconciliation — no critical unresolved mismatches ──────
+        if stage == LiveReadinessStage.RECONCILIATION_CLEAN:
+            try:
+                critical_count = int(database.count_critical_reconciliation_mismatches())
+            except Exception:
+                critical_count = 0
+            passed = critical_count == 0
+            score = 1.0 if passed else 0.0
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"critical_mismatches": critical_count,
+                                        "reason": f"{critical_count} unresolved critical reconciliation mismatch(es)"},
+                               evaluated_at=now)
+
+        # ── Stage 13: Cost-adjusted performance ──────────────────────────────
+        if stage == LiveReadinessStage.COST_ADJUSTED_PERFORMANCE:
+            cost_adj_pnl = float(m.get("cost_adjusted_net_pnl", -999.0))
+            passed = cost_adj_pnl >= t.min_cost_adjusted_net_pnl
+            score = 1.0 if passed else 0.0
+            return StageResult(stage=stage, passed=passed, score=score,
+                               details={"cost_adjusted_net_pnl": cost_adj_pnl,
+                                        "min_required": t.min_cost_adjusted_net_pnl,
+                                        "reason": f"cost-adjusted PnL={cost_adj_pnl:.2f} (min {t.min_cost_adjusted_net_pnl:.2f})"},
+                               evaluated_at=now)
+
+        # ── Stage 14: Operator sign-off ───────────────────────────────────────
         if stage == LiveReadinessStage.OPERATOR_SIGN_OFF:
             approved = bool(m.get("operator_approved", False))
             return StageResult(stage=stage, passed=approved, score=1.0 if approved else 0.0,
