@@ -371,17 +371,21 @@ All order flow passes through a single `ExecutionService` that wires safety → 
 ```
 ExecutionService.submit()
       │
-      ├──► SafetyGuardrails.validate()     (LIVE mode only)
+      ├──► SafetyGuardrails.validate()     (PAPER + SHADOW + LIVE by default)
       ├──► BrokerAdapter.place_order()     (dispatches to correct broker)
       └──► TransactionCostEngine.compute() (attaches cost breakdown to result)
 ```
 
-Three adapters ship out of the box:
+Every order attempt — approved or rejected — is written to the `execution_audit` table and accessible via `GET /api/ibkr/executions`. **No order placement ever bypasses `ExecutionService`.**
+
+Adapters shipped:
 
 | Adapter | Mode | Behaviour |
 |---------|------|-----------|
 | `PaperBrokerAdapter` | PAPER | Full simulated fills with slippage |
-| `ShadowBrokerAdapter` | SHADOW | Mirrors live data, no real orders |
+| `ShadowBrokerAdapter` | SHADOW | Virtual fills only — no network calls |
+| `IBKRPaperBrokerAdapter` | PAPER | Real fills via IBKR Client Portal Gateway |
+| `IBKRShadowBrokerAdapter` | SHADOW | Mirrors IBKR market data; execution is virtual via `ShadowBroker` |
 | `LiveBrokerStubAdapter` | LIVE | Rejects all orders until a real broker is wired up |
 
 ```python
@@ -394,19 +398,265 @@ result = svc.submit("AAPL", "buy", 100, 150.0, strategy_id="strat-001")
 
 ---
 
+## IBKR Paper Trading
+
+> **Live trading is not enabled.** The integration supports IBKR paper accounts only. No live account credentials are read or used anywhere in the codebase.
+
+### Setup
+
+1. Download and run **IBKR Client Portal Gateway**:
+   ```bash
+   ./bin/run.sh root/conf.yaml
+   ```
+2. Log in at `https://localhost:5000` (self-signed cert — accept the browser warning).
+3. Set environment variables:
+   ```bash
+   export IBKR_GATEWAY_URL=https://localhost:5000
+   export IBKR_ACCOUNT_ID=DUQ844775   # must start with DU
+   ```
+
+### PAPER vs. SHADOW
+
+| | `IBKRPaperBrokerAdapter` (PAPER) | `IBKRShadowBrokerAdapter` (SHADOW) |
+|-|----------------------------------|-------------------------------------|
+| **Orders sent to IBKR** | Yes — to paper account | **Never** |
+| **Fills source** | IBKR gateway | `ShadowBroker` (simulated) |
+| **Network required** | Yes | No |
+| **Use case** | End-to-end paper validation | Local dev, CI, unit testing |
+
+`IBKRShadowBrokerAdapter` is a true virtual execution mode. Its `place_order()` routes exclusively through `ShadowBroker` and never calls any IBKR API — not even the paper gateway.
+
+### Account Safety Checks
+
+Before any order reaches the IBKR gateway, `IBKRPaperBrokerAdapter.place_order()` verifies:
+- Account ID starts with `DU` (paper prefix)
+- Any non-`DU` account → order is `REJECTED` immediately, violation saved to DB, no network call made
+
+### Safety Enforcement
+
+`SafetyConfig` enforces guardrails in **PAPER, SHADOW, and LIVE** modes by default (previously LIVE only). Override:
+
+```python
+from quant_platform.execution.safety import SafetyConfig
+from quant_platform.execution.modes import TradingMode
+
+cfg = SafetyConfig(
+    enforce_for_modes=[TradingMode.LIVE],  # relax to LIVE-only for specific use cases
+    blocked_symbols=["SPX", "VIX"],
+)
+```
+
+### Kill Switch
+
+The kill switch is **persistent across restarts** (stored in `kill_switch_state` SQLite table, loaded on startup via `load_kill_switch_from_db()`).
+
+```python
+from quant_platform.execution.safety import enable_kill_switch, disable_kill_switch, kill_switch_active
+
+enable_kill_switch(reason="Flash crash detected", by="risk_officer")
+kill_switch_active()  # → True
+
+disable_kill_switch(by="risk_officer")
+kill_switch_active()  # → False
+```
+
+REST endpoints: `POST /api/safety/kill-switch/enable` · `POST /api/safety/kill-switch/disable` · `GET /api/safety/kill-switch`
+
+### Smoke Test
+
+Validates end-to-end connectivity and safety plumbing against the paper gateway. Fully environment-configurable — no hardcoded account IDs.
+
+```bash
+# Connectivity + safety checks only (no order placed):
+python scripts/ibkr_paper_smoke_test.py
+
+# Target a specific paper account:
+IBKR_EXPECTED_ACCOUNT_ID=DUQ844775 python scripts/ibkr_paper_smoke_test.py
+
+# Use a different test symbol:
+IBKR_SMOKE_TEST_SYMBOL=SPY python scripts/ibkr_paper_smoke_test.py
+
+# Enable a real 1-share test order (requires explicit opt-in):
+IBKR_ALLOW_TEST_ORDER=true python scripts/ibkr_paper_smoke_test.py
+```
+
+| Env var | Default | Purpose |
+|---------|---------|---------|
+| `IBKR_EXPECTED_ACCOUNT_ID` | (unset) | If set, abort if account doesn't match |
+| `IBKR_EXPECTED_ACCOUNT_PREFIX` | `DU` | Required prefix (safety guard) |
+| `IBKR_SMOKE_TEST_SYMBOL` | `AAPL` | Symbol for price checks and optional test order |
+| `IBKR_ALLOW_TEST_ORDER` | `false` | Set to `true` to place a real 1-share paper order |
+
+All order placement goes through `ExecutionService` — the script never calls `broker.place_order()` directly. The adapter's `get_latest_price()` public method is used for price lookups, not `adapter._ibkr`.
+
+**Smoke test flow** — sections run in order; script exits early if gateway is unreachable:
+
+| Section | What is checked | Notes |
+|---------|-----------------|-------|
+| Account Safety | Prefix matches `IBKR_EXPECTED_ACCOUNT_PREFIX` (default `DU`) | Aborts if live account detected |
+| Account ID Match | If `IBKR_EXPECTED_ACCOUNT_ID` set, account must match exactly | Skipped if env var not set |
+| Kill Switch | Kill switch is inactive at startup | Must be off before smoke test |
+| Gateway Connectivity | `broker.is_connected()` via Client Portal Gateway | Remaining steps skipped if unreachable |
+| Account Info | Equity > 0, broker tag = `ibkr_paper`, currency = USD | Read-only |
+| Positions | Endpoint returns a list | Read-only |
+| Open Orders | Endpoint returns a list | Read-only |
+| Market Data | Price > 0 for `IBKR_SMOKE_TEST_SYMBOL` and `SPY` | Read-only |
+| ExecutionService Setup | Adapter created, `account_id` public, `get_latest_price()` public | Verifies public API contract |
+| Safety Rejection | `SMOKE_BLOCKED` symbol rejected by guardrails; order status = `rejected` | Always runs; no broker call |
+| Optional Test Order | 1-share market buy via `ExecutionService` | Off by default; `IBKR_ALLOW_TEST_ORDER=true` to enable |
+| Execution Audit | Audit table readable; extended fields present (`latency_ms`, `error_type`, `price_estimate`) | Read-only |
+
+Default mode is **read-only** — no order is placed unless `IBKR_ALLOW_TEST_ORDER=true`. The safety rejection test always runs and demonstrates that blocked symbols are caught before reaching the broker.
+
+### Pre-Flight Checklist
+
+Six-point operational readiness check before starting a paper trading validation run:
+
+```bash
+# Run against the live DB:
+python scripts/ibkr_paper_checklist.py
+
+# Use a separate DB:
+IBKR_CHECKLIST_DB_PATH=/tmp/checklist.db python scripts/ibkr_paper_checklist.py
+```
+
+| Check | What is validated |
+|-------|-------------------|
+| 1. Account Safety | Account starts with `DU` — live accounts abort immediately |
+| 2. Gateway Connectivity | Gateway reachable and authenticated |
+| 3. Kill Switch Toggle | `activate_kill_switch()` → verify active → `deactivate_kill_switch()` → verify inactive |
+| 4. Safety Rejection | `CHECKLIST_BLOCKED` symbol rejected via `ExecutionService` |
+| 5. Execution Audit | Audit table readable; extended fields present |
+| 6. Reconciliation | `ReconciliationService.run()` completes; no critical mismatches |
+
+The checklist always restores the kill switch to its pre-run state. No live order is ever placed.
+
+### Continuous Paper Runner
+
+A long-running loop that generates signals and submits orders through `ExecutionService`:
+
+```bash
+# Run with defaults (AAPL + SPY, 60-second interval, MA crossover strategy):
+python scripts/run_ibkr_paper_runner.py
+
+# Custom configuration:
+IBKR_RUNNER_SYMBOLS=AAPL,SPY,QQQ \
+IBKR_RUNNER_INTERVAL=30 \
+IBKR_RUNNER_STRATEGY=rsi \
+python scripts/run_ibkr_paper_runner.py
+```
+
+| Env var | Default | Purpose |
+|---------|---------|---------|
+| `IBKR_RUNNER_SYMBOLS` | `AAPL,SPY` | Comma-separated symbol list |
+| `IBKR_RUNNER_INTERVAL` | `60` | Seconds between ticks |
+| `IBKR_RUNNER_STRATEGY` | `ma_crossover` | `ma_crossover` / `rsi` / `momentum` |
+| `IBKR_RUNNER_ID` | `paper_runner_1` | Runner instance name (for heartbeat key) |
+| `IBKR_RUNNER_DB_PATH` | `quant_platform.db` | SQLite DB path |
+| `IBKR_RUNNER_MAX_ITERS` | `0` | Stop after N iterations (0 = forever) |
+
+The runner records a heartbeat (status, positions, PnL snapshot, signals) on every tick and is visible via `GET /api/ibkr/status`. Kill switch is checked before every iteration. Only `IBKRPaperBrokerAdapter` is ever instantiated — live accounts are blocked at the adapter level.
+
+### PnL Reconciliation
+
+Compares IBKR paper account positions against the system's execution audit to detect mismatches:
+
+```bash
+# Trigger via API:
+GET /api/ibkr/reconciliation?run=true
+
+# Fetch recent reconciliation history:
+GET /api/ibkr/reconciliation?limit=20
+```
+
+| Severity | Meaning |
+|----------|---------|
+| `ok` | All positions match (within ±0.01 shares) |
+| `warning` | Mismatch ≤ 1 share — investigate |
+| `critical` | Mismatch > 1 share, gateway unreachable, or equity ≤ 0 — blocks live readiness |
+
+Unresolved critical mismatches block the `RECONCILIATION_CLEAN` stage of the live-readiness pipeline.
+
+### Supervisor Dashboard
+
+The **Supervisor** page at `/supervisor` in the Next.js dashboard provides a real-time operational view of the paper trading system. It auto-refreshes every 30 seconds and shows:
+
+- IBKR connection status (gateway reachable, authenticated, paper-only, account ID)
+- Account equity and daily P&L snapshot
+- Paper runner heartbeat, status, days active, and last-tick signals
+- Execution summary (total submitted / approved / rejected by safety)
+- Reconciliation last run, status, critical mismatch count
+- Kill switch state with activation time and reason
+- Recent execution table with latency, trading mode, and error type
+- Safety rejections table with violation reason
+
+The page sources all data from a single API call:
+
+```bash
+GET /api/ibkr/status
+```
+
+Returns a full health snapshot:
+- `live_trading_enabled: false` — always
+- Gateway connection and authentication status
+- Account ID (verified to start with `DU`)
+- Open positions and open order count
+- Recent execution attempts + safety rejections
+- Unresolved reconciliation warnings
+- Paper runner last heartbeat and PnL
+
+No route in the IBKR router accesses `adapter._ibkr`, `adapter._broker()`, or any private broker/client fields. All broker interaction is through the public adapter API.
+
+### Execution Audit Trail
+
+Every order attempt (approved or rejected) is recorded in the `execution_audit` table:
+
+| Field | Description |
+|-------|-------------|
+| `request_id` | UUID per attempt |
+| `strategy_id` | Originating strategy |
+| `trading_mode` | paper / shadow / live |
+| `broker_adapter` | Adapter class name |
+| `account_id` | Account used |
+| `symbol` / `side` / `quantity` | Order details |
+| `price_estimate` | Price used for safety checks |
+| `limit_price` / `stop_price` | Order limits (if set) |
+| `safety_approved` | Whether guardrails passed |
+| `rejection_reason` | If rejected, why |
+| `submitted_to_broker` | Whether the broker was actually called |
+| `broker_order_id` | Gateway-assigned order ID |
+| `cost_breakdown` | JSON cost breakdown (filled orders) |
+| `latency_ms` | Broker round-trip time in milliseconds |
+| `error_type` | `safety_rejection` / `not_implemented` / `broker_rejection` |
+| `error_message` | Full error text |
+| `broker_response_raw` | Sanitized raw broker response |
+
+```bash
+GET /api/ibkr/executions?limit=50&symbol=AAPL
+```
+
+---
+
 ## Live Readiness Pipeline
 
-7-stage gate that must pass before any strategy is promoted to live trading:
+14-stage gate that must pass before any strategy is promoted to live trading:
 
 | Stage | Check | Default Threshold |
 |-------|-------|-------------------|
 | 1. Backtest Quality | Sharpe ≥ 1.0, MaxDD ≤ 20% | configurable |
 | 2. Walk-Forward | OOS/IS Sharpe ratio ≥ 0.6 | configurable |
-| 3. Shadow Performance | Shadow Sharpe ≥ 0.5, ≥ 21 days | configurable |
-| 4. Cost Impact | Cost-adjusted Sharpe ≥ 0.3 | configurable |
-| 5. Risk Limits | All position/leverage limits pass | — |
-| 6. Drawdown Tolerance | Live MaxDD ≤ 15% | configurable |
-| 7. Operator Sign-off | Manual approval required | always |
+| 3. Paper Trading Minimum | ≥ 30 paper trading days, net PnL ≥ 0 | configurable |
+| 4. Shadow Performance | Shadow Sharpe ≥ 0.5, ≥ 21 days | configurable |
+| 5. Cost Impact | Cost-adjusted Sharpe ≥ 0.3 | configurable |
+| 6. Risk Limits | All position/leverage limits pass | — |
+| 7. Drawdown Tolerance | Live MaxDD ≤ 15% | configurable |
+| 8. No Unresolved Violations | Zero safety violations in last 24 h | configurable |
+| 9. Monte Carlo | Monte Carlo passed + 5th-pct Sharpe ≥ 0 | configurable |
+| 10. Drift Threshold | Alpha drift score ≤ 0.25 (WATCHLIST ceiling) | configurable |
+| 11. Paper Runner Ran | Runner active ≥ 5 calendar days | configurable |
+| 12. Reconciliation Clean | Zero unresolved critical reconciliation mismatches | — |
+| 13. Cost-Adjusted Performance | Net PnL after TX costs ≥ 0 | configurable |
+| 14. Operator Sign-off | Manual approval required | always |
 
 ```python
 from quant_platform.execution.readiness import LiveReadinessPipeline
