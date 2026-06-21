@@ -24,6 +24,8 @@ def init(path: str | Path) -> None:
         _upgrade_schema_p2(conn)
         _upgrade_schema_p1(conn)
         _upgrade_schema_p3(conn)
+        _upgrade_schema_ibkr(conn)
+        _upgrade_schema_ibkr_v2(conn)
 
 
 @contextmanager
@@ -2397,3 +2399,479 @@ def get_lifecycle_history(strategy_id: str, limit: int = 20) -> list[dict]:
             (strategy_id, limit),
         ).fetchall()
         return [_row_to_dict(r) for r in rows]
+
+
+# ── Phase 2 IBKR schema ───────────────────────────────────────────────────────
+
+def _upgrade_schema_ibkr(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        -- Full audit trail for every order attempt through ExecutionService
+        CREATE TABLE IF NOT EXISTS execution_audit (
+            request_id          TEXT PRIMARY KEY,
+            strategy_id         TEXT NOT NULL DEFAULT '',
+            trading_mode        TEXT NOT NULL,
+            broker_adapter      TEXT NOT NULL,
+            account_id          TEXT NOT NULL DEFAULT '',
+            symbol              TEXT NOT NULL,
+            side                TEXT NOT NULL,
+            quantity            REAL NOT NULL,
+            order_type          TEXT NOT NULL,
+            safety_approved     INTEGER NOT NULL DEFAULT 0,
+            rejection_reason    TEXT NOT NULL DEFAULT '',
+            submitted_to_broker INTEGER NOT NULL DEFAULT 0,
+            broker_order_id     TEXT NOT NULL DEFAULT '',
+            timestamp           TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exec_audit_ts
+            ON execution_audit(timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_exec_audit_symbol
+            ON execution_audit(symbol, timestamp DESC);
+
+        -- Per-strategy live alpha tracking state
+        CREATE TABLE IF NOT EXISTS alpha_tracking_state (
+            strategy_id         TEXT PRIMARY KEY,
+            expected_sharpe     REAL NOT NULL DEFAULT 0,
+            actual_sharpe       REAL NOT NULL DEFAULT 0,
+            expected_drawdown   REAL NOT NULL DEFAULT 0,
+            actual_drawdown     REAL NOT NULL DEFAULT 0,
+            expected_turnover   REAL NOT NULL DEFAULT 0,
+            actual_turnover     REAL NOT NULL DEFAULT 0,
+            expected_win_rate   REAL NOT NULL DEFAULT 0,
+            actual_win_rate     REAL NOT NULL DEFAULT 0,
+            drift_score         REAL NOT NULL DEFAULT 0,
+            status              TEXT NOT NULL DEFAULT 'nominal',
+            last_updated        TEXT NOT NULL,
+            alert_sent          INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- Alerts emitted when drift threshold is exceeded
+        CREATE TABLE IF NOT EXISTS alpha_tracking_alerts (
+            id          TEXT PRIMARY KEY,
+            strategy_id TEXT NOT NULL,
+            alert_type  TEXT NOT NULL,
+            drift_score REAL NOT NULL,
+            old_status  TEXT NOT NULL,
+            new_status  TEXT NOT NULL,
+            message     TEXT NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_alpha_alerts_strategy
+            ON alpha_tracking_alerts(strategy_id, created_at DESC);
+    """)
+
+
+# ── Execution audit trail ─────────────────────────────────────────────────────
+
+def save_execution_audit(record: dict) -> str:
+    rid = record.get("request_id") or str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO execution_audit
+               (request_id, strategy_id, trading_mode, broker_adapter, account_id,
+                symbol, side, quantity, order_type, safety_approved, rejection_reason,
+                submitted_to_broker, broker_order_id, timestamp)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (rid,
+             record.get("strategy_id", ""),
+             record.get("trading_mode", ""),
+             record.get("broker_adapter", ""),
+             record.get("account_id", ""),
+             record.get("symbol", ""),
+             record.get("side", ""),
+             record.get("quantity", 0),
+             record.get("order_type", ""),
+             1 if record.get("safety_approved") else 0,
+             record.get("rejection_reason", ""),
+             1 if record.get("submitted_to_broker") else 0,
+             record.get("broker_order_id", ""),
+             datetime.utcnow().isoformat()),
+        )
+    return rid
+
+
+def get_execution_audit(
+    limit: int = 100,
+    strategy_id: str | None = None,
+    symbol: str | None = None,
+) -> list[dict]:
+    with _connect() as conn:
+        conditions, params = [], []
+        if strategy_id:
+            conditions.append("strategy_id = ?"); params.append(strategy_id)
+        if symbol:
+            conditions.append("symbol = ?"); params.append(symbol)
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = conn.execute(
+            f"SELECT * FROM execution_audit {where} ORDER BY timestamp DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Alpha tracking state ──────────────────────────────────────────────────────
+
+def upsert_alpha_tracking_state(strategy_id: str, **fields) -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT strategy_id FROM alpha_tracking_state WHERE strategy_id=?",
+            (strategy_id,),
+        ).fetchone()
+        if existing:
+            set_clause = ", ".join(f"{k}=?" for k in fields)
+            vals = list(fields.values()) + [now, strategy_id]
+            conn.execute(
+                f"UPDATE alpha_tracking_state SET {set_clause}, last_updated=? WHERE strategy_id=?",
+                vals,
+            )
+        else:
+            fields.setdefault("expected_sharpe", 0.0)
+            fields.setdefault("actual_sharpe", 0.0)
+            fields.setdefault("expected_drawdown", 0.0)
+            fields.setdefault("actual_drawdown", 0.0)
+            fields.setdefault("expected_turnover", 0.0)
+            fields.setdefault("actual_turnover", 0.0)
+            fields.setdefault("expected_win_rate", 0.0)
+            fields.setdefault("actual_win_rate", 0.0)
+            fields.setdefault("drift_score", 0.0)
+            fields.setdefault("status", "nominal")
+            fields.setdefault("alert_sent", 0)
+            cols = ["strategy_id", "last_updated"] + list(fields.keys())
+            vals = [strategy_id, now] + list(fields.values())
+            placeholders = ", ".join("?" * len(cols))
+            conn.execute(
+                f"INSERT INTO alpha_tracking_state ({', '.join(cols)}) VALUES ({placeholders})",
+                vals,
+            )
+
+
+def get_alpha_tracking_state(strategy_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM alpha_tracking_state WHERE strategy_id=?", (strategy_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_all_alpha_tracking_states() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM alpha_tracking_state ORDER BY drift_score DESC"
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def save_alpha_tracking_alert(
+    strategy_id: str,
+    alert_type: str,
+    drift_score: float,
+    old_status: str,
+    new_status: str,
+    message: str,
+) -> str:
+    aid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO alpha_tracking_alerts
+               (id, strategy_id, alert_type, drift_score, old_status, new_status,
+                message, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (aid, strategy_id, alert_type, drift_score, old_status, new_status,
+             message, datetime.utcnow().isoformat()),
+        )
+    return aid
+
+
+def get_alpha_tracking_alerts(
+    strategy_id: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    with _connect() as conn:
+        if strategy_id:
+            rows = conn.execute(
+                """SELECT * FROM alpha_tracking_alerts WHERE strategy_id=?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (strategy_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM alpha_tracking_alerts ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def count_recent_safety_violations(hours: int = 24) -> int:
+    """Count safety violations logged in the last N hours."""
+    from datetime import timedelta
+    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) as n FROM safety_violations WHERE rejected_at >= ?",
+            (cutoff,),
+        ).fetchone()
+    return row["n"] if row else 0
+
+
+# ── Phase 2.5 IBKR schema (v2) ───────────────────────────────────────────────
+
+def _add_column_if_missing(
+    conn: sqlite3.Connection, table: str, column: str, definition: str
+) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _upgrade_schema_ibkr_v2(conn: sqlite3.Connection) -> None:
+    """Additive migration: richer execution_audit + runner heartbeats + reconciliation."""
+    # ── Extend execution_audit with debugging/timing fields ───────────────────
+    for col, defn in (
+        ("price_estimate",     "REAL NOT NULL DEFAULT 0"),
+        ("limit_price",        "REAL"),
+        ("stop_price",         "REAL"),
+        ("cost_breakdown",     "TEXT NOT NULL DEFAULT ''"),
+        ("latency_ms",         "INTEGER NOT NULL DEFAULT 0"),
+        ("error_type",         "TEXT NOT NULL DEFAULT ''"),
+        ("error_message",      "TEXT NOT NULL DEFAULT ''"),
+        ("broker_response_raw","TEXT NOT NULL DEFAULT ''"),
+    ):
+        _add_column_if_missing(conn, "execution_audit", col, defn)
+
+    conn.executescript("""
+        -- Paper runner heartbeats (status + position + PnL snapshot per tick)
+        CREATE TABLE IF NOT EXISTS paper_runner_heartbeats (
+            id           TEXT PRIMARY KEY,
+            runner_id    TEXT NOT NULL,
+            status       TEXT NOT NULL DEFAULT 'running',
+            last_error   TEXT NOT NULL DEFAULT '',
+            positions    TEXT NOT NULL DEFAULT '{}',
+            pnl_snapshot REAL NOT NULL DEFAULT 0,
+            signals      TEXT NOT NULL DEFAULT '[]',
+            timestamp    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_runner_hb_ts
+            ON paper_runner_heartbeats(runner_id, timestamp DESC);
+
+        -- Reconciliation: one row per reconciliation run
+        CREATE TABLE IF NOT EXISTS reconciliation_runs (
+            id              TEXT PRIMARY KEY,
+            run_at          TEXT NOT NULL,
+            account_id      TEXT NOT NULL DEFAULT '',
+            status          TEXT NOT NULL DEFAULT 'ok',
+            matched_count   INTEGER NOT NULL DEFAULT 0,
+            warning_count   INTEGER NOT NULL DEFAULT 0,
+            critical_count  INTEGER NOT NULL DEFAULT 0,
+            ibkr_equity     REAL NOT NULL DEFAULT 0,
+            ibkr_cash       REAL NOT NULL DEFAULT 0,
+            summary         TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_recon_runs_ts
+            ON reconciliation_runs(run_at DESC);
+
+        -- Reconciliation: individual position / cash / order mismatches
+        CREATE TABLE IF NOT EXISTS reconciliation_warnings (
+            id              TEXT PRIMARY KEY,
+            run_id          TEXT NOT NULL,
+            warning_type    TEXT NOT NULL,
+            severity        TEXT NOT NULL DEFAULT 'warning',
+            symbol          TEXT NOT NULL DEFAULT '',
+            system_value    TEXT NOT NULL DEFAULT '',
+            ibkr_value      TEXT NOT NULL DEFAULT '',
+            details         TEXT NOT NULL DEFAULT '',
+            resolved        INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_recon_warnings_run
+            ON reconciliation_warnings(run_id);
+        CREATE INDEX IF NOT EXISTS idx_recon_unresolved
+            ON reconciliation_warnings(resolved, created_at DESC);
+    """)
+
+
+# ── Execution audit trail (extended) ─────────────────────────────────────────
+
+def save_execution_audit(record: dict) -> str:
+    rid = record.get("request_id") or str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO execution_audit
+               (request_id, strategy_id, trading_mode, broker_adapter, account_id,
+                symbol, side, quantity, order_type, safety_approved, rejection_reason,
+                submitted_to_broker, broker_order_id, timestamp,
+                price_estimate, limit_price, stop_price, cost_breakdown,
+                latency_ms, error_type, error_message, broker_response_raw)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (rid,
+             record.get("strategy_id", ""),
+             record.get("trading_mode", ""),
+             record.get("broker_adapter", ""),
+             record.get("account_id", ""),
+             record.get("symbol", ""),
+             record.get("side", ""),
+             record.get("quantity", 0),
+             record.get("order_type", ""),
+             1 if record.get("safety_approved") else 0,
+             record.get("rejection_reason", ""),
+             1 if record.get("submitted_to_broker") else 0,
+             record.get("broker_order_id", ""),
+             datetime.utcnow().isoformat(),
+             record.get("price_estimate", 0.0),
+             record.get("limit_price"),
+             record.get("stop_price"),
+             record.get("cost_breakdown", ""),
+             record.get("latency_ms", 0),
+             record.get("error_type", ""),
+             record.get("error_message", ""),
+             record.get("broker_response_raw", "")),
+        )
+    return rid
+
+
+def get_execution_audit(
+    limit: int = 100,
+    strategy_id: str | None = None,
+    symbol: str | None = None,
+) -> list[dict]:
+    with _connect() as conn:
+        conditions, params = [], []
+        if strategy_id:
+            conditions.append("strategy_id = ?"); params.append(strategy_id)
+        if symbol:
+            conditions.append("symbol = ?"); params.append(symbol)
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = conn.execute(
+            f"SELECT * FROM execution_audit {where} ORDER BY timestamp DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Paper runner heartbeats ───────────────────────────────────────────────────
+
+def save_paper_runner_heartbeat(
+    runner_id: str,
+    status: str = "running",
+    last_error: str = "",
+    positions: str = "{}",
+    pnl_snapshot: float = 0.0,
+    signals: str = "[]",
+) -> str:
+    hb_id = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO paper_runner_heartbeats
+               (id, runner_id, status, last_error, positions, pnl_snapshot, signals, timestamp)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (hb_id, runner_id, status, last_error, positions, pnl_snapshot,
+             signals, datetime.utcnow().isoformat()),
+        )
+    return hb_id
+
+
+def get_latest_runner_heartbeat(runner_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            """SELECT * FROM paper_runner_heartbeats
+               WHERE runner_id=? ORDER BY timestamp DESC LIMIT 1""",
+            (runner_id,),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_runner_days_active(runner_id: str) -> int:
+    """Count distinct calendar days on which the runner logged a heartbeat."""
+    with _connect() as conn:
+        row = conn.execute(
+            """SELECT COUNT(DISTINCT date(timestamp)) as days
+               FROM paper_runner_heartbeats
+               WHERE runner_id=? AND status='running'""",
+            (runner_id,),
+        ).fetchone()
+    return int(row["days"]) if row else 0
+
+
+# ── Reconciliation ────────────────────────────────────────────────────────────
+
+def save_reconciliation_run(
+    run_id: str,
+    run_at: str,
+    account_id: str = "",
+    status: str = "ok",
+    matched_count: int = 0,
+    warning_count: int = 0,
+    critical_count: int = 0,
+    ibkr_equity: float = 0.0,
+    ibkr_cash: float = 0.0,
+    summary: str = "",
+) -> str:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO reconciliation_runs
+               (id, run_at, account_id, status, matched_count, warning_count,
+                critical_count, ibkr_equity, ibkr_cash, summary)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, run_at, account_id, status, matched_count, warning_count,
+             critical_count, ibkr_equity, ibkr_cash, summary),
+        )
+    return run_id
+
+
+def save_reconciliation_warning(
+    run_id: str,
+    warning_type: str,
+    severity: str = "warning",
+    symbol: str = "",
+    system_value: str = "",
+    ibkr_value: str = "",
+    details: str = "",
+) -> str:
+    wid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO reconciliation_warnings
+               (id, run_id, warning_type, severity, symbol, system_value,
+                ibkr_value, details, resolved, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+            (wid, run_id, warning_type, severity, symbol, system_value,
+             ibkr_value, details, datetime.utcnow().isoformat()),
+        )
+    return wid
+
+
+def get_reconciliation_runs(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM reconciliation_runs ORDER BY run_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_reconciliation_warnings(
+    run_id: str | None = None,
+    unresolved_only: bool = False,
+    limit: int = 100,
+) -> list[dict]:
+    with _connect() as conn:
+        conditions, params = [], []
+        if run_id:
+            conditions.append("run_id = ?"); params.append(run_id)
+        if unresolved_only:
+            conditions.append("resolved = 0")
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = conn.execute(
+            f"SELECT * FROM reconciliation_warnings {where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def count_critical_reconciliation_mismatches() -> int:
+    """Count unresolved critical reconciliation warnings."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) as n FROM reconciliation_warnings WHERE severity='critical' AND resolved=0",
+        ).fetchone()
+    return int(row["n"]) if row else 0
