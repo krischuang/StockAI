@@ -21,6 +21,9 @@ def init(path: str | Path) -> None:
         _upgrade_schema(conn)
         _upgrade_schema_v2(conn)
         _upgrade_schema_v3(conn)
+        _upgrade_schema_p2(conn)
+        _upgrade_schema_p1(conn)
+        _upgrade_schema_p3(conn)
 
 
 @contextmanager
@@ -1150,6 +1153,14 @@ def save_alpha_backtest(alpha_id: str, result_dict: dict) -> None:
         )
 
 
+def get_alpha_backtest_result(alpha_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM alpha_backtest_results WHERE alpha_id = ?", (alpha_id,)
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
 def get_alpha_candidates(universe: str | None = None, status: str | None = None,
                          limit: int = 200) -> list[dict]:
     with _connect() as conn:
@@ -1210,6 +1221,285 @@ def get_alpha_formula_strings(universe: str) -> list[str]:
     return [r["formula_str"] for r in rows]
 
 
+# ── Phase 2 schema upgrade ────────────────────────────────────────────────────
+
+def _upgrade_schema_p2(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS discovery_jobs (
+            id              TEXT PRIMARY KEY,
+            status          TEXT NOT NULL DEFAULT 'running',
+            universe        TEXT NOT NULL,
+            n_target        INTEGER NOT NULL,
+            n_generated     INTEGER NOT NULL DEFAULT 0,
+            n_accepted      INTEGER NOT NULL DEFAULT 0,
+            started_at      TEXT NOT NULL,
+            completed_at    TEXT,
+            error           TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS regime_snapshots (
+            id              TEXT PRIMARY KEY,
+            detected_at     TEXT NOT NULL,
+            regime          TEXT NOT NULL,
+            confidence      REAL NOT NULL,
+            method          TEXT NOT NULL DEFAULT 'rule_based',
+            features        TEXT,
+            history         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_regime_detected ON regime_snapshots(detected_at);
+
+        CREATE TABLE IF NOT EXISTS research_reports (
+            id              TEXT PRIMARY KEY,
+            cycle_id        TEXT NOT NULL,
+            generated_at    TEXT NOT NULL,
+            summary         TEXT NOT NULL,
+            top_new_alphas  TEXT NOT NULL,
+            worst_alphas    TEXT NOT NULL,
+            regime_analysis TEXT NOT NULL,
+            portfolio_impact TEXT NOT NULL,
+            risk_summary    TEXT NOT NULL,
+            recommendations TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_reports_generated ON research_reports(generated_at);
+
+        CREATE TABLE IF NOT EXISTS alpha_decay_signals (
+            id              TEXT PRIMARY KEY,
+            alpha_id        TEXT NOT NULL,
+            signal_type     TEXT NOT NULL,
+            severity        TEXT NOT NULL,
+            metric_name     TEXT NOT NULL,
+            current_value   REAL NOT NULL,
+            threshold       REAL NOT NULL,
+            recommendation  TEXT NOT NULL,
+            detected_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_decay_alpha ON alpha_decay_signals(alpha_id, detected_at);
+
+        CREATE TABLE IF NOT EXISTS regime_wfo_results (
+            id              TEXT PRIMARY KEY,
+            alpha_id        TEXT NOT NULL,
+            validated_at    TEXT NOT NULL,
+            stability_score REAL NOT NULL,
+            consistency_score REAL NOT NULL,
+            robustness_score  REAL NOT NULL,
+            passed          INTEGER NOT NULL DEFAULT 0,
+            rejection_reasons TEXT NOT NULL,
+            per_regime      TEXT NOT NULL,
+            regime_type_summary TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rwfo_alpha ON regime_wfo_results(alpha_id);
+    """)
+
+
+# ── Phase 2 DB functions ──────────────────────────────────────────────────────
+
+def save_discovery_job(job_id: str, status: str, universe: list, n_target: int) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO discovery_jobs
+               (id, status, universe, n_target, started_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (job_id, status, json.dumps(universe), n_target,
+             datetime.utcnow().isoformat()),
+        )
+
+
+def update_discovery_job(job_id: str, status: str, n_generated: int,
+                         n_accepted: int, completed_at: str,
+                         error: str = "") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE discovery_jobs
+               SET status=?, n_generated=?, n_accepted=?, completed_at=?, error=?
+               WHERE id=?""",
+            (status, n_generated, n_accepted, completed_at, error or None, job_id),
+        )
+
+
+def get_discovery_jobs(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM discovery_jobs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def insert_alpha_candidate(
+    alpha_id: str, job_id: str | None, formula_str: str,
+    complexity: int, depth: int, universe: str,
+    status: str, quality_score: float,
+    warnings: list[str], error: str,
+) -> None:
+    """Insert an alpha candidate with a pre-assigned ID."""
+    with _connect() as conn:
+        try:
+            conn.execute(
+                """INSERT INTO alpha_candidates
+                   (id, job_id, formula_str, complexity, depth, universe,
+                    status, quality_score, warnings, error, generated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (alpha_id, job_id, formula_str, complexity, depth, universe,
+                 status, quality_score, json.dumps(warnings),
+                 error or None, datetime.utcnow().isoformat()),
+            )
+        except Exception:
+            pass  # duplicate formula — ignore
+
+
+def save_alpha_backtest_result(
+    alpha_id: str,
+    metrics: dict, is_metrics: dict, oos_metrics: dict,
+    equity_curve: list, dates: list,
+    yearly_returns: dict, monthly_returns: dict,
+    top_holdings: list, top_n: int, rebalance_freq: str,
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO alpha_backtest_results
+               (alpha_id, cagr, sharpe_ratio, sortino_ratio, max_drawdown_pct,
+                win_rate, annual_volatility, avg_turnover, annual_turnover,
+                stability_score, total_return, n_rebalances, n_days,
+                equity_curve, dates, yearly_returns, monthly_returns,
+                is_sharpe, oos_sharpe, is_cagr, oos_cagr,
+                top_holdings, top_n, rebalance_freq)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (alpha_id,
+             metrics.get("cagr"), metrics.get("sharpe_ratio"),
+             metrics.get("sortino_ratio"), metrics.get("max_drawdown_pct"),
+             metrics.get("win_rate"), metrics.get("annual_volatility"),
+             metrics.get("avg_turnover"), metrics.get("annual_turnover"),
+             metrics.get("stability_score"), metrics.get("total_return"),
+             metrics.get("n_rebalances"), metrics.get("n_days"),
+             json.dumps(equity_curve), json.dumps(dates),
+             json.dumps(yearly_returns), json.dumps(monthly_returns),
+             is_metrics.get("sharpe_ratio"), oos_metrics.get("sharpe_ratio"),
+             is_metrics.get("cagr"), oos_metrics.get("cagr"),
+             json.dumps(top_holdings), top_n, rebalance_freq),
+        )
+        conn.execute(
+            "UPDATE alpha_candidates SET status=?, quality_score=?, backtested_at=? WHERE id=?",
+            (status if (status := "accepted") else "backtested",
+             metrics.get("sharpe_ratio", 0), datetime.utcnow().isoformat(), alpha_id),
+        )
+
+
+def get_alpha_candidates_with_results(
+    statuses: list[str] | None = None,
+    limit: int = 500,
+) -> list[dict]:
+    with _connect() as conn:
+        where = ""
+        params: list = []
+        if statuses:
+            placeholders = ",".join("?" * len(statuses))
+            where = f"WHERE c.status IN ({placeholders})"
+            params = list(statuses)
+        rows = conn.execute(
+            f"""SELECT c.*, b.cagr, b.sharpe_ratio, b.sortino_ratio,
+                       b.max_drawdown_pct, b.win_rate, b.stability_score,
+                       b.is_sharpe, b.oos_sharpe, b.equity_curve, b.n_days
+                FROM alpha_candidates c
+                LEFT JOIN alpha_backtest_results b ON b.alpha_id = c.id
+                {where}
+                ORDER BY c.quality_score DESC NULLS LAST
+                LIMIT ?""",
+            params + [limit],
+        ).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        if isinstance(d.get("equity_curve"), str):
+            try:
+                d["equity_curve"] = json.loads(d["equity_curve"])
+            except Exception:
+                d["equity_curve"] = []
+        d["backtest_results"] = {
+            "sharpe_ratio": d.get("sharpe_ratio"),
+            "is_sharpe": d.get("is_sharpe"),
+            "oos_sharpe": d.get("oos_sharpe"),
+            "equity_curve": d.get("equity_curve", []),
+        }
+        result.append(d)
+    return result
+
+
+def save_regime_snapshot(regime: str, confidence: float,
+                          method: str, features: dict, history: list) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO regime_snapshots
+               (id, detected_at, regime, confidence, method, features, history)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (rid, datetime.utcnow().isoformat(), regime, confidence, method,
+             json.dumps(features), json.dumps(history)),
+        )
+    return rid
+
+
+def get_latest_regime() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM regime_snapshots ORDER BY detected_at DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_regime_history(days: int = 30) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM regime_snapshots ORDER BY detected_at DESC LIMIT ?", (days,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def save_research_report(report: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO research_reports
+               (id, cycle_id, generated_at, summary, top_new_alphas, worst_alphas,
+                regime_analysis, portfolio_impact, risk_summary, recommendations)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (report["report_id"], report["cycle_id"], report["generated_at"],
+             json.dumps(report["summary"]),
+             json.dumps(report["top_new_alphas"]),
+             json.dumps(report["worst_alphas"]),
+             json.dumps(report["regime_analysis"]),
+             json.dumps(report["portfolio_impact"]),
+             json.dumps(report["risk_summary"]),
+             json.dumps(report["recommendations"])),
+        )
+
+
+def get_research_reports(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM research_reports ORDER BY generated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def save_regime_wfo_result(alpha_id: str, result: dict) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO regime_wfo_results
+               (id, alpha_id, validated_at, stability_score, consistency_score,
+                robustness_score, passed, rejection_reasons, per_regime,
+                regime_type_summary)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (rid, alpha_id, datetime.utcnow().isoformat(),
+             result.get("stability_score", 0),
+             result.get("regime_consistency_score", 0),
+             result.get("robustness_score", 0),
+             int(result.get("passed", False)),
+             json.dumps(result.get("rejection_reasons", [])),
+             json.dumps(result.get("per_regime", {})),
+             json.dumps(result.get("regime_type_summary", {}))),
+        )
+    return rid
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     for key, val in d.items():
@@ -1219,3 +1509,891 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
             except json.JSONDecodeError:
                 pass
     return d
+
+
+# ── Phase 1 schema ────────────────────────────────────────────────────────────
+
+def _upgrade_schema_p1(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        -- Shadow trading sessions
+        CREATE TABLE IF NOT EXISTS shadow_sessions (
+            session_id          TEXT PRIMARY KEY,
+            strategy_id         TEXT NOT NULL,
+            strategy_name       TEXT NOT NULL,
+            universe            TEXT NOT NULL,
+            starting_capital    REAL NOT NULL,
+            commission_rate     REAL NOT NULL DEFAULT 0.001,
+            slippage_pct        REAL NOT NULL DEFAULT 0.001,
+            status              TEXT NOT NULL DEFAULT 'active',
+            created_at          TEXT NOT NULL,
+            closed_at           TEXT,
+            close_reason        TEXT,
+            metrics             TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_sessions_strategy
+            ON shadow_sessions(strategy_id);
+
+        -- Orders generated during shadow sessions
+        CREATE TABLE IF NOT EXISTS shadow_orders (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT NOT NULL,
+            order_id        TEXT NOT NULL UNIQUE,
+            symbol          TEXT NOT NULL,
+            side            TEXT NOT NULL,
+            order_type      TEXT NOT NULL,
+            quantity        REAL NOT NULL,
+            limit_price     REAL,
+            stop_price      REAL,
+            status          TEXT NOT NULL,
+            filled_quantity REAL NOT NULL DEFAULT 0,
+            avg_fill_price  REAL,
+            commission      REAL NOT NULL DEFAULT 0,
+            submitted_at    TEXT NOT NULL,
+            filled_at       TEXT,
+            notes           TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_orders_session
+            ON shadow_orders(session_id);
+
+        -- Fill events (one row per fill)
+        CREATE TABLE IF NOT EXISTS shadow_fills (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT NOT NULL,
+            order_id        TEXT NOT NULL,
+            symbol          TEXT NOT NULL,
+            side            TEXT NOT NULL,
+            quantity        REAL NOT NULL,
+            fill_price      REAL NOT NULL,
+            commission      REAL NOT NULL DEFAULT 0,
+            realised_pnl    REAL NOT NULL DEFAULT 0,
+            filled_at       TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_fills_session
+            ON shadow_fills(session_id);
+
+        -- Daily position snapshots per session
+        CREATE TABLE IF NOT EXISTS shadow_positions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT NOT NULL,
+            symbol          TEXT NOT NULL,
+            quantity        REAL NOT NULL,
+            avg_cost        REAL NOT NULL,
+            market_value    REAL NOT NULL,
+            unrealised_pnl  REAL NOT NULL DEFAULT 0,
+            updated_at      TEXT NOT NULL,
+            UNIQUE(session_id, symbol)
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_positions_session
+            ON shadow_positions(session_id);
+
+        -- Daily PnL/equity snapshots
+        CREATE TABLE IF NOT EXISTS shadow_pnl_snapshots (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT NOT NULL,
+            date            TEXT NOT NULL,
+            equity          REAL NOT NULL,
+            cash            REAL NOT NULL,
+            num_positions   INTEGER NOT NULL DEFAULT 0,
+            realised_pnl    REAL NOT NULL DEFAULT 0,
+            unrealised_pnl  REAL NOT NULL DEFAULT 0,
+            total_pnl       REAL NOT NULL DEFAULT 0,
+            trades_today    INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(session_id, date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_shadow_pnl_session
+            ON shadow_pnl_snapshots(session_id, date);
+
+        -- Safety guardrail violations
+        CREATE TABLE IF NOT EXISTS safety_violations (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol          TEXT NOT NULL,
+            side            TEXT NOT NULL,
+            quantity        REAL NOT NULL,
+            price           REAL NOT NULL,
+            order_value     REAL NOT NULL,
+            strategy_id     TEXT NOT NULL DEFAULT '',
+            mode            TEXT NOT NULL DEFAULT 'live',
+            violations      TEXT NOT NULL,
+            rejected_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_safety_violations_symbol
+            ON safety_violations(symbol, rejected_at);
+
+        -- Kill switch state (single-row table)
+        CREATE TABLE IF NOT EXISTS kill_switch_state (
+            id          INTEGER PRIMARY KEY DEFAULT 1,
+            enabled     INTEGER NOT NULL DEFAULT 0,
+            reason      TEXT NOT NULL DEFAULT '',
+            changed_by  TEXT NOT NULL DEFAULT 'system',
+            changed_at  TEXT NOT NULL
+        );
+
+        -- Live readiness stage log
+        CREATE TABLE IF NOT EXISTS live_readiness_stages (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            strategy_id     TEXT NOT NULL,
+            stage           TEXT NOT NULL,
+            status          TEXT NOT NULL,
+            score           REAL,
+            details         TEXT,
+            evaluated_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_readiness_strategy
+            ON live_readiness_stages(strategy_id, stage);
+
+        -- Full readiness report snapshots
+        CREATE TABLE IF NOT EXISTS readiness_reports (
+            id              TEXT PRIMARY KEY,
+            strategy_id     TEXT NOT NULL,
+            generated_at    TEXT NOT NULL,
+            overall_status  TEXT NOT NULL,
+            overall_score   REAL NOT NULL,
+            stage_results   TEXT NOT NULL,
+            recommendations TEXT NOT NULL,
+            approved_for_live INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_readiness_reports_strategy
+            ON readiness_reports(strategy_id, generated_at);
+    """)
+
+
+# ── Phase 1 DB functions ──────────────────────────────────────────────────────
+
+# Shadow sessions ---
+
+def create_shadow_session(
+    session_id: str,
+    strategy_id: str,
+    strategy_name: str,
+    universe: list,
+    starting_capital: float,
+    commission_rate: float = 0.001,
+    slippage_pct: float = 0.001,
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO shadow_sessions
+               (session_id, strategy_id, strategy_name, universe,
+                starting_capital, commission_rate, slippage_pct, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, strategy_id, strategy_name, json.dumps(universe),
+             starting_capital, commission_rate, slippage_pct,
+             datetime.utcnow().isoformat()),
+        )
+
+
+def get_shadow_session(session_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM shadow_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+def list_shadow_sessions(status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM shadow_sessions WHERE status = ? ORDER BY created_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM shadow_sessions ORDER BY created_at DESC"
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def close_shadow_session(session_id: str, metrics: dict, reason: str = "manual") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE shadow_sessions
+               SET status = 'closed', closed_at = ?, close_reason = ?, metrics = ?
+               WHERE session_id = ?""",
+            (datetime.utcnow().isoformat(), reason, json.dumps(metrics), session_id),
+        )
+
+
+# Shadow orders ---
+
+def save_shadow_order(session_id: str, order: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO shadow_orders
+               (session_id, order_id, symbol, side, order_type, quantity,
+                limit_price, stop_price, status, filled_quantity, avg_fill_price,
+                commission, submitted_at, filled_at, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, order["order_id"], order["symbol"], order["side"],
+             order["order_type"], order["quantity"],
+             order.get("limit_price"), order.get("stop_price"),
+             order["status"], order.get("filled_quantity", 0),
+             order.get("avg_fill_price"), order.get("commission", 0),
+             order.get("submitted_at"), order.get("filled_at"), order.get("notes")),
+        )
+
+
+def get_shadow_orders(session_id: str, status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM shadow_orders WHERE session_id = ? AND status = ? ORDER BY submitted_at",
+                (session_id, status),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM shadow_orders WHERE session_id = ? ORDER BY submitted_at",
+                (session_id,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Shadow fills ---
+
+def save_shadow_fill(session_id: str, fill: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO shadow_fills
+               (session_id, order_id, symbol, side, quantity, fill_price,
+                commission, realised_pnl, filled_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, fill["order_id"], fill["symbol"], fill["side"],
+             fill["quantity"], fill["fill_price"], fill.get("commission", 0),
+             fill.get("realised_pnl", 0), fill["filled_at"]),
+        )
+
+
+def get_shadow_fills(session_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shadow_fills WHERE session_id = ? ORDER BY filled_at",
+            (session_id,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Shadow positions ---
+
+def upsert_shadow_positions(session_id: str, rows: list[dict]) -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        for row in rows:
+            conn.execute(
+                """INSERT INTO shadow_positions
+                   (session_id, symbol, quantity, avg_cost, market_value,
+                    unrealised_pnl, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id, symbol) DO UPDATE SET
+                       quantity = excluded.quantity,
+                       avg_cost = excluded.avg_cost,
+                       market_value = excluded.market_value,
+                       unrealised_pnl = excluded.unrealised_pnl,
+                       updated_at = excluded.updated_at""",
+                (session_id, row["symbol"], row["quantity"], row["avg_cost"],
+                 row["market_value"], row.get("unrealised_pnl", 0), now),
+            )
+
+
+def get_shadow_positions(session_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shadow_positions WHERE session_id = ?", (session_id,)
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Shadow PnL snapshots ---
+
+def save_shadow_pnl_snapshot(session_id: str, snapshot: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO shadow_pnl_snapshots
+               (session_id, date, equity, cash, num_positions,
+                realised_pnl, unrealised_pnl, total_pnl, trades_today)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, snapshot["date"], snapshot["equity"], snapshot["cash"],
+             snapshot.get("num_positions", 0), snapshot.get("realised_pnl", 0),
+             snapshot.get("unrealised_pnl", 0), snapshot.get("total_pnl", 0),
+             snapshot.get("trades_today", 0)),
+        )
+
+
+def get_shadow_pnl_snapshots(session_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shadow_pnl_snapshots WHERE session_id = ? ORDER BY date",
+            (session_id,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Safety guardrails ---
+
+def save_safety_violation(violation: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO safety_violations
+               (symbol, side, quantity, price, order_value,
+                strategy_id, mode, violations, rejected_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (violation["symbol"], violation["side"], violation["quantity"],
+             violation["price"], violation.get("order_value", 0),
+             violation.get("strategy_id", ""), violation.get("mode", "live"),
+             json.dumps(violation.get("violations", [])),
+             violation.get("rejected_at", datetime.utcnow().isoformat())),
+        )
+
+
+def get_safety_violations(symbol: str | None = None, limit: int = 100) -> list[dict]:
+    with _connect() as conn:
+        if symbol:
+            rows = conn.execute(
+                """SELECT * FROM safety_violations WHERE symbol = ?
+                   ORDER BY rejected_at DESC LIMIT ?""",
+                (symbol, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM safety_violations ORDER BY rejected_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Kill switch ---
+
+def set_kill_switch(enabled: bool, reason: str = "", changed_by: str = "system") -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO kill_switch_state (id, enabled, reason, changed_by, changed_at)
+               VALUES (1, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                   enabled = excluded.enabled,
+                   reason = excluded.reason,
+                   changed_by = excluded.changed_by,
+                   changed_at = excluded.changed_at""",
+            (1 if enabled else 0, reason, changed_by, now),
+        )
+
+
+def get_kill_switch_state() -> dict:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM kill_switch_state WHERE id = 1").fetchone()
+        if row:
+            return _row_to_dict(row)
+        return {"enabled": 0, "reason": "", "changed_by": "system", "changed_at": None}
+
+
+# Live readiness ---
+
+def save_readiness_stage(strategy_id: str, stage: str, status: str,
+                          score: float | None = None, details: dict | None = None) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO live_readiness_stages
+               (strategy_id, stage, status, score, details, evaluated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (strategy_id, stage, status, score,
+             json.dumps(details) if details else None,
+             datetime.utcnow().isoformat()),
+        )
+
+
+def get_readiness_stages(strategy_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM live_readiness_stages WHERE strategy_id = ?
+               ORDER BY evaluated_at DESC""",
+            (strategy_id,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def save_readiness_report(report_id: str, strategy_id: str, overall_status: str,
+                           overall_score: float, stage_results: dict,
+                           recommendations: list, approved: bool) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO readiness_reports
+               (id, strategy_id, generated_at, overall_status, overall_score,
+                stage_results, recommendations, approved_for_live)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (report_id, strategy_id, datetime.utcnow().isoformat(),
+             overall_status, overall_score,
+             json.dumps(stage_results), json.dumps(recommendations),
+             1 if approved else 0),
+        )
+
+
+def get_readiness_reports(strategy_id: str, limit: int = 10) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM readiness_reports WHERE strategy_id = ?
+               ORDER BY generated_at DESC LIMIT ?""",
+            (strategy_id, limit),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# ── Phase 3 schema ────────────────────────────────────────────────────────────
+
+def _upgrade_schema_p3(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        -- Strategy-level capital allocation snapshots
+        CREATE TABLE IF NOT EXISTS strategy_allocations (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at      TEXT NOT NULL,
+            method          TEXT NOT NULL,
+            total_capital   REAL NOT NULL,
+            weights         TEXT NOT NULL,
+            capital         TEXT NOT NULL,
+            portfolio_sharpe REAL,
+            portfolio_return REAL,
+            portfolio_vol   REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_strat_alloc_created
+            ON strategy_allocations(created_at DESC);
+
+        -- Rebalance events
+        CREATE TABLE IF NOT EXISTS rebalance_events (
+            id              TEXT PRIMARY KEY,
+            trigger         TEXT NOT NULL,
+            triggered_at    TEXT NOT NULL,
+            applied_at      TEXT NOT NULL,
+            approved_by     TEXT NOT NULL,
+            plan            TEXT NOT NULL,
+            n_adjustments   INTEGER NOT NULL DEFAULT 0,
+            total_turnover  REAL NOT NULL DEFAULT 0,
+            estimated_cost  REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_rebalance_triggered
+            ON rebalance_events(triggered_at DESC);
+
+        -- Governance approval queue
+        CREATE TABLE IF NOT EXISTS governance_queue (
+            item_id         TEXT PRIMARY KEY,
+            action_type     TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'pending',
+            payload         TEXT NOT NULL,
+            requested_by    TEXT NOT NULL,
+            requested_at    TEXT NOT NULL,
+            reviewed_by     TEXT NOT NULL DEFAULT '',
+            reviewed_at     TEXT NOT NULL DEFAULT '',
+            review_notes    TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_gov_status
+            ON governance_queue(status, requested_at DESC);
+
+        -- Governance event log
+        CREATE TABLE IF NOT EXISTS governance_events (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type      TEXT NOT NULL,
+            payload         TEXT NOT NULL,
+            occurred_at     TEXT NOT NULL
+        );
+
+        -- Fund-level daily snapshots
+        CREATE TABLE IF NOT EXISTS fund_snapshots (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot_date   TEXT NOT NULL,
+            total_capital   REAL NOT NULL,
+            nav             REAL NOT NULL,
+            daily_pnl       REAL NOT NULL DEFAULT 0,
+            cumulative_return REAL NOT NULL DEFAULT 0,
+            portfolio_vol   REAL NOT NULL DEFAULT 0,
+            portfolio_sharpe REAL NOT NULL DEFAULT 0,
+            max_drawdown    REAL NOT NULL DEFAULT 0,
+            n_strategies    INTEGER NOT NULL DEFAULT 0,
+            n_active        INTEGER NOT NULL DEFAULT 0,
+            governance_mode TEXT NOT NULL DEFAULT 'manual',
+            metadata        TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_fund_snapshots_date
+            ON fund_snapshots(snapshot_date);
+
+        -- WorkerAI tasks
+        CREATE TABLE IF NOT EXISTS worker_tasks (
+            task_id         TEXT PRIMARY KEY,
+            task_type       TEXT NOT NULL,
+            title           TEXT NOT NULL,
+            description     TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'queued',
+            created_by      TEXT NOT NULL DEFAULT 'system',
+            assigned_to     TEXT NOT NULL DEFAULT 'worker_ai',
+            priority        INTEGER NOT NULL DEFAULT 2,
+            created_at      TEXT NOT NULL,
+            started_at      TEXT NOT NULL DEFAULT '',
+            completed_at    TEXT NOT NULL DEFAULT '',
+            output          TEXT NOT NULL DEFAULT '{}',
+            error           TEXT NOT NULL DEFAULT '',
+            governance_item_id TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_worker_tasks_status
+            ON worker_tasks(status, created_at DESC);
+
+        -- WorkerAI implementation proposals
+        CREATE TABLE IF NOT EXISTS implementation_proposals (
+            proposal_id         TEXT PRIMARY KEY,
+            task_id             TEXT NOT NULL,
+            title               TEXT NOT NULL,
+            description         TEXT NOT NULL,
+            proposed_changes    TEXT NOT NULL,
+            expected_impact     TEXT NOT NULL,
+            status              TEXT NOT NULL DEFAULT 'pending',
+            created_at          TEXT NOT NULL,
+            governance_item_id  TEXT NOT NULL DEFAULT ''
+        );
+
+        -- Strategy lifecycle records (unified 10-state)
+        CREATE TABLE IF NOT EXISTS strategy_lifecycles (
+            strategy_id     TEXT PRIMARY KEY,
+            status          TEXT NOT NULL DEFAULT 'candidate',
+            pipeline_score  REAL,
+            metrics         TEXT,
+            live_metrics    TEXT,
+            paper_metrics   TEXT,
+            shadow_metrics  TEXT,
+            days_in_state   INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_status
+            ON strategy_lifecycles(status);
+
+        -- Lifecycle transition history
+        CREATE TABLE IF NOT EXISTS lifecycle_transitions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            strategy_id     TEXT NOT NULL,
+            from_status     TEXT NOT NULL,
+            to_status       TEXT NOT NULL,
+            reason          TEXT NOT NULL,
+            triggered_by    TEXT NOT NULL DEFAULT 'system',
+            occurred_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_transitions_strategy
+            ON lifecycle_transitions(strategy_id, occurred_at DESC);
+    """)
+
+
+# ── Phase 3 DB functions ──────────────────────────────────────────────────────
+
+# Strategy allocations ---
+
+def save_strategy_allocation(method: str, total_capital: float,
+                              weights: dict, capital_alloc: dict,
+                              portfolio_sharpe: float = 0.0,
+                              portfolio_return: float = 0.0,
+                              portfolio_vol: float = 0.0) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO strategy_allocations
+               (created_at, method, total_capital, weights, capital,
+                portfolio_sharpe, portfolio_return, portfolio_vol)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (datetime.utcnow().isoformat(), method, total_capital,
+             json.dumps(weights), json.dumps(capital_alloc),
+             portfolio_sharpe, portfolio_return, portfolio_vol),
+        )
+
+
+def get_latest_strategy_allocation() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_allocations ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+def get_strategy_allocation_history(limit: int = 30) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM strategy_allocations ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Rebalance events ---
+
+def save_rebalance_event(plan_dict: dict, approved_by: str = "system") -> str:
+    import uuid as _uuid
+    event_id = str(_uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO rebalance_events
+               (id, trigger, triggered_at, applied_at, approved_by,
+                plan, n_adjustments, total_turnover, estimated_cost)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (event_id,
+             plan_dict.get("trigger", ""),
+             plan_dict.get("triggered_at", now),
+             now, approved_by,
+             json.dumps(plan_dict),
+             len(plan_dict.get("adjustments", [])),
+             plan_dict.get("total_turnover", 0),
+             plan_dict.get("estimated_cost", 0)),
+        )
+    return event_id
+
+
+def get_rebalance_history(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM rebalance_events ORDER BY triggered_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+# Governance queue ---
+
+def save_governance_item(item: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO governance_queue
+               (item_id, action_type, status, payload, requested_by,
+                requested_at, reviewed_by, reviewed_at, review_notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (item["item_id"], item["action_type"], item["status"],
+             json.dumps(item.get("payload", {})),
+             item.get("requested_by", ""), item.get("requested_at", ""),
+             item.get("reviewed_by", ""), item.get("reviewed_at", ""),
+             item.get("review_notes", "")),
+        )
+
+
+def get_governance_item(item_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM governance_queue WHERE item_id = ?", (item_id,)
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+def update_governance_item(item_id: str, item: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE governance_queue
+               SET status=?, reviewed_by=?, reviewed_at=?, review_notes=?
+               WHERE item_id=?""",
+            (item.get("status", ""), item.get("reviewed_by", ""),
+             item.get("reviewed_at", ""), item.get("review_notes", ""),
+             item_id),
+        )
+
+
+def get_governance_items(status: str | None = None, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                """SELECT * FROM governance_queue WHERE status=?
+                   ORDER BY requested_at DESC LIMIT ?""",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM governance_queue ORDER BY requested_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def save_governance_event(event: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO governance_events (event_type, payload, occurred_at)
+               VALUES (?, ?, ?)""",
+            (event.get("event_type", ""), json.dumps(event),
+             event.get("occurred_at", datetime.utcnow().isoformat())),
+        )
+
+
+# Fund snapshots ---
+
+def save_fund_snapshot(snapshot: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO fund_snapshots
+               (snapshot_date, total_capital, nav, daily_pnl,
+                cumulative_return, portfolio_vol, portfolio_sharpe,
+                max_drawdown, n_strategies, n_active, governance_mode, metadata)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (snapshot.get("snapshot_date", datetime.utcnow().date().isoformat()),
+             snapshot.get("total_capital", 0),
+             snapshot.get("nav", 0),
+             snapshot.get("daily_pnl", 0),
+             snapshot.get("cumulative_return", 0),
+             snapshot.get("portfolio_vol", 0),
+             snapshot.get("portfolio_sharpe", 0),
+             snapshot.get("max_drawdown", 0),
+             snapshot.get("n_strategies", 0),
+             snapshot.get("n_active", 0),
+             snapshot.get("governance_mode", "manual"),
+             json.dumps(snapshot.get("metadata", {}))),
+        )
+
+
+def get_fund_history(limit: int = 90) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM fund_snapshots ORDER BY snapshot_date DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def get_latest_fund_snapshot() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM fund_snapshots ORDER BY snapshot_date DESC LIMIT 1"
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+# Worker tasks ---
+
+def save_worker_task(task: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO worker_tasks
+               (task_id, task_type, title, description, status,
+                created_by, assigned_to, priority, created_at,
+                started_at, completed_at, output, error, governance_item_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (task["task_id"], task["task_type"], task.get("title", ""),
+             task.get("description", ""), task.get("status", "queued"),
+             task.get("created_by", "system"), task.get("assigned_to", "worker_ai"),
+             task.get("priority", 2), task.get("created_at", ""),
+             task.get("started_at", ""), task.get("completed_at", ""),
+             json.dumps(task.get("output", {})),
+             task.get("error", ""), task.get("governance_item_id", "")),
+        )
+
+
+def get_worker_task(task_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM worker_tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+def update_worker_task(task_id: str, task: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE worker_tasks
+               SET status=?, started_at=?, completed_at=?, output=?, error=?
+               WHERE task_id=?""",
+            (task.get("status", ""), task.get("started_at", ""),
+             task.get("completed_at", ""),
+             json.dumps(task.get("output", {})),
+             task.get("error", ""), task_id),
+        )
+
+
+def get_worker_tasks(status: str | None = None, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                """SELECT * FROM worker_tasks WHERE status=?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM worker_tasks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def save_implementation_proposal(proposal: dict) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO implementation_proposals
+               (proposal_id, task_id, title, description,
+                proposed_changes, expected_impact, status,
+                created_at, governance_item_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (proposal["proposal_id"], proposal.get("task_id", ""),
+             proposal.get("title", ""), proposal.get("description", ""),
+             json.dumps(proposal.get("proposed_changes", [])),
+             json.dumps(proposal.get("expected_impact", {})),
+             proposal.get("status", "pending"),
+             proposal.get("created_at", ""),
+             proposal.get("governance_item_id", "")),
+        )
+
+
+# Strategy lifecycle ---
+
+def upsert_lifecycle(strategy_id: str, status: str, **kwargs) -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT strategy_id FROM strategy_lifecycles WHERE strategy_id=?",
+            (strategy_id,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """UPDATE strategy_lifecycles
+                   SET status=?, updated_at=?, days_in_state=0
+                   WHERE strategy_id=?""",
+                (status, now, strategy_id),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO strategy_lifecycles
+                   (strategy_id, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?)""",
+                (strategy_id, status, now, now),
+            )
+
+
+def get_lifecycle(strategy_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_lifecycles WHERE strategy_id=?",
+            (strategy_id,),
+        ).fetchone()
+        return _row_to_dict(row) if row else None
+
+
+def get_all_lifecycles(status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM strategy_lifecycles WHERE status=? ORDER BY updated_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM strategy_lifecycles ORDER BY updated_at DESC"
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def log_lifecycle_transition(strategy_id: str, from_status: str,
+                              to_status: str, reason: str,
+                              triggered_by: str = "system") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO lifecycle_transitions
+               (strategy_id, from_status, to_status, reason, triggered_by, occurred_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (strategy_id, from_status, to_status, reason,
+             triggered_by, datetime.utcnow().isoformat()),
+        )
+
+
+def get_lifecycle_history(strategy_id: str, limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM lifecycle_transitions
+               WHERE strategy_id=?
+               ORDER BY occurred_at DESC LIMIT ?""",
+            (strategy_id, limit),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]

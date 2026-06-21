@@ -28,6 +28,11 @@ Thumbs.db
 .vscode/
 *.swp
 
+# Type checking / linting / test caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
 # Node / dashboard
 dashboard/node_modules/
 dashboard/.next/

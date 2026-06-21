@@ -7,21 +7,24 @@ A professional quantitative investment platform built for systematic strategy re
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        quant_platform/                          │
-│                                                                 │
-│  strategies/ ──► research/ ──► governance/ ──► execution/       │
-│  (signals)       (validate)     (lifecycle)     (orders)        │
-│                      │               │               │          │
-│                  factors/       risk/ limits    portfolio/       │
-│                  (ranking)    (emergency)      (allocation)     │
-│                      │               │               │          │
-│                   ml/ ai/       reporting/       api/            │
-│                 (alpha)        (attribution)   (FastAPI)        │
-└─────────────────────────────────────────────────────────────────┘
-         ▲                                            ▼
-   live_trader/                                  dashboard/
-  (daily runner)                               (Next.js UI)
+┌───────────────────────────────────────────────────────────────────────┐
+│                          quant_platform/                              │
+│                                                                       │
+│  alpha_engine/ ──► factors/ ──► governance/ ──► execution/            │
+│  (discovery)      (registry)    (lifecycle)     (orders + safety)     │
+│        │               │               │               │              │
+│   autonomous/      portfolio/       regime/          costs.py          │
+│  (research loop)  (alloc+rebal)   (detection)    (tx cost model)      │
+│        │               │               │               │              │
+│   worker_ai/       research/        risk/           adapters.py        │
+│  (AI delegate)    (backtest)      (VaR/CVaR)      (broker ABC)        │
+│                                       │               │              │
+│                                    api/          position_sizer.py    │
+│                                  (FastAPI)       (6 sizing models)    │
+└───────────────────────────────────────────────────────────────────────┘
+         ▲                                                ▼
+   live_trader/                                      dashboard/
+  (daily runner)                                   (Next.js UI)
          ▲
  backtesting_engine/
   (offline CSV)
@@ -33,10 +36,10 @@ A professional quantitative investment platform built for systematic strategy re
 
 | Module | Purpose |
 |--------|---------|
-| `quant_platform/` | Institutional quant platform — research, risk, execution |
+| `quant_platform/` | Institutional quant platform — research, risk, execution, governance |
 | `live_trader/` | Daily automated trading bot (paper & live) |
 | `backtesting_engine/` | Lightweight offline backtester with CSV data |
-| `dashboard/` | Next.js web UI for live monitoring and research |
+| `dashboard/` | Next.js web UI for live monitoring, research, and fund governance |
 
 ---
 
@@ -49,13 +52,13 @@ The core of the system. Structured in layers so every component has a single res
 ```
 quant_platform/
 ├── core/
-│   ├── database.py              SQLite persistence (all platform state)
+│   ├── database.py              SQLite persistence (WAL mode, all platform state)
 │   └── cache.py                 In-memory price/data cache
 │
 ├── strategies/
 │   ├── base.py                  BaseStrategy ABC, Signal, ParameterSpace
 │   ├── examples.py              MA Crossover, RSI Mean Reversion, Momentum
-│   └── registry.py             Central strategy registry
+│   └── registry.py              Central strategy registry
 │
 ├── research/                    ── Strategy Research ──
 │   ├── metrics.py               CAGR, Sharpe, Sortino, Calmar, MaxDD, WinRate, PF, Expectancy
@@ -67,13 +70,41 @@ quant_platform/
 │
 ├── governance/                  ── Strategy Lifecycle ──
 │   ├── strategy_governor.py     State machine (Research→Paper→Live→Paused→Retired)
-│   └── pipeline.py              Stage-gate promotion with pass/fail criteria
+│   ├── pipeline.py              Stage-gate promotion with pass/fail criteria
+│   ├── framework.py             Governance modes (MANUAL / SEMI_AUTONOMOUS / FULLY_AUTONOMOUS)
+│   └── lifecycle_manager.py     Unified 10-state autonomous lifecycle machine
+│
+├── alpha_engine/                ── Alpha Research ──
+│   ├── formula.py               Expression tree DSL (19 factors, 17 operators)
+│   ├── evaluator.py             Vectorized pandas factor evaluation
+│   ├── backtester.py            Alpha backtester (Sharpe, Calmar, Profit Factor, Recovery)
+│   ├── scorer.py                Composite quality scorer (6-metric weighted formula)
+│   ├── pipeline.py              7-stage alpha validation pipeline
+│   └── lifecycle.py             Alpha decay state machine (5 states)
 │
 ├── factors/
-│   └── engine.py                Factor scoring: Momentum, Value, Quality, Low-Vol, Growth
+│   ├── engine.py                Cross-sectional factor scoring (Momentum, Value, Quality, …)
+│   ├── discovery/               Automated factor discovery loop
+│   └── registry.py              Centralized FactorRegistry with 19 factors + 17 operators
+│
+├── regime/
+│   ├── detector.py              4-method regime detection (rule-based, HMM, k-means, ML)
+│   └── router.py                Strategy-to-regime routing with allocation multipliers
 │
 ├── portfolio/
-│   └── constructor.py           Equal Weight, Risk Parity, Vol-Target, Kelly, MVO
+│   ├── constructor.py           Asset-level: Equal Weight, Risk Parity, Vol-Target, Kelly, MVO
+│   ├── allocator.py             Strategy-level: 8 allocation models (HRP, BL, Confidence, …)
+│   └── rebalancer.py            Autonomous rebalancer (5 triggers, 6 actions, turnover cap)
+│
+├── execution/                   ── Order Execution ──
+│   ├── safety.py                10-rule safety guardrails + global kill switch
+│   ├── costs.py                 Transaction cost engine (commission + spread + impact + borrow)
+│   ├── adapters.py              Broker abstraction (Paper, Shadow, LiveStub adapters)
+│   ├── readiness.py             7-stage live readiness governance pipeline
+│   ├── position_sizer.py        Dynamic position sizing (6 models, drawdown-adaptive)
+│   └── brokers/
+│       ├── base.py              Abstract broker interface
+│       └── paper.py             Full paper broker (slippage, commission, fills)
 │
 ├── risk/
 │   └── engine.py                VaR (95/99%), CVaR, stress tests, sector exposure
@@ -83,17 +114,25 @@ quant_platform/
 │   └── pipeline.py              XGBoost + LightGBM + RF ensemble, walk-forward training
 │
 ├── ai/
-│   └── research_agent.py        Claude-powered strategy hypothesis generation and evaluation
+│   └── research_agent.py        Claude-powered strategy hypothesis generation
 │
-├── execution/
-│   └── brokers/
-│       ├── base.py              Abstract broker interface
-│       └── paper.py             Full paper broker (slippage, commission, fills)
+├── autonomous/
+│   ├── research_loop.py         Continuous alpha discovery and lifecycle management loop
+│   └── worker_ai.py             WorkerAI delegation agent (governance-constrained)
 │
-├── api/
-│   └── main.py                  FastAPI backend (17 endpoints for the dashboard)
-│
-└── config.yaml                  Single config for all modules
+└── api/
+    ├── main.py                  FastAPI application (all routers registered)
+    ├── portfolio_router.py      Portfolio construction and NAV
+    ├── quant_router.py          Strategy research and backtest triggers
+    ├── regime_router.py         Regime detection and routing
+    ├── alpha_factory_router.py  Alpha registry, lifecycle, decay endpoints
+    ├── safety_router.py         Safety guardrails and kill switch
+    ├── shadow_router.py         Shadow trading sessions
+    ├── readiness_router.py      Live readiness governance pipeline
+    ├── allocator_router.py      Strategy-level capital allocation
+    ├── rebalancer_router.py     Portfolio rebalancing plans and execution
+    ├── governance_router.py     Approval queue, mode control, lifecycle transitions
+    └── fund_router.py           Fund-level overview, snapshots, governance summary
 ```
 
 ### Setup
@@ -110,32 +149,13 @@ pip install -r quant_platform/requirements.txt
 uvicorn quant_platform.api.main:app --reload --port 8000
 ```
 
-### API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/status` | Platform health + last run info |
-| GET | `/api/portfolio` | Current NAV, positions, equity history |
-| GET | `/api/portfolio/history` | Daily NAV history for charting |
-| GET | `/api/risk` | Latest risk report |
-| GET | `/api/risk/history` | Risk metrics over time |
-| GET | `/api/research` | All backtest runs summary |
-| GET | `/api/research/{id}` | Single backtest detail |
-| POST | `/api/research/run` | Trigger a new backtest |
-| GET | `/api/research/wfo` | Walk-forward results list |
-| GET | `/api/factors` | Latest factor scores and rankings |
-| GET | `/api/factors/history` | Factor score history |
-| GET | `/api/signals` | Recent signals |
-| GET | `/api/trades` | Trade journal |
-| POST | `/api/ml/train` | Trigger ML model training |
-| GET | `/api/ml/predictions` | Latest ML predictions |
-| POST | `/api/ai/discover` | Trigger AI strategy discovery session |
-
 ---
 
 ## Strategy Lifecycle
 
-Every strategy must pass through formal stage gates before touching real capital.
+Every strategy must pass through formal stage gates before touching real capital. The platform supports two lifecycle systems that work together.
+
+### Classic Promotion Pipeline
 
 ```
 Research
@@ -156,7 +176,539 @@ Live ── Active trading, daily monitoring
 Paused / Retired
 ```
 
-### Strategy Governance API
+### Autonomous 10-State Lifecycle (Phase 3)
+
+```
+CANDIDATE ──auto──► VALIDATING ──pass──► PAPER ──► SHADOW ──► ACTIVE
+                        │ fail                                    │
+                        ▼                                  soft decay ▼
+                     RETIRED                              WATCHLIST ◄──► ACTIVE (recovery)
+                                                              │
+                                                       hard decay ▼
+                                                          DEGRADED
+                                                              │ negative Sharpe
+                                                              ▼
+                                                           PAUSED ──30d──► RETIRED ──90d──► ARCHIVED
+```
+
+```python
+from quant_platform.governance.lifecycle_manager import AutonomousLifecycleManager, StrategyLifecycleState
+
+mgr = AutonomousLifecycleManager()
+
+# Force a specific transition
+event = mgr.transition("strat-001", StrategyLifecycleState.PAPER, reason="Passed validation")
+
+# Auto-evaluate all non-terminal strategies against live metrics
+events = mgr.evaluate_all()
+```
+
+---
+
+## Alpha Factory
+
+A centralized factor + operator DSL for building, evaluating, and ranking alpha expressions.
+
+### Factor Registry
+
+19 built-in factors across 9 categories:
+
+| Category | Factors |
+|----------|---------|
+| Price | `open`, `high`, `low`, `close` |
+| Returns | `returns` |
+| Volume | `volume`, `adv` |
+| Volatility | `volatility`, `skewness` |
+| Momentum | `momentum`, `roc` |
+| Technical | `rsi`, `macd` |
+| Trend | `trend`, `relative_strength` |
+| Mean Reversion | `mean_reversion` |
+| Breadth | `market_breadth` |
+
+17 operators across 3 classes:
+
+| Class | Operators |
+|-------|-----------|
+| Cross-sectional | `rank`, `zscore`, `demean`, `scale`, `winsorize` |
+| Time-series unary | `ts_mean`, `ts_std`, `ts_min`, `ts_max`, `ts_delta`, `ts_delay`, `ts_rank`, `decay_linear` |
+| Binary | `add`, `sub`, `mul`, `div` |
+
+```python
+from quant_platform.factors.registry import REGISTRY
+
+REGISTRY.describe()           # summary by category
+REGISTRY.all_factors()        # list[FactorMeta]
+REGISTRY.factors_by_category("momentum")
+```
+
+### Alpha Validation Pipeline (7 stages)
+
+```
+Stage 1: Structure        — expression depth, operator count, duplicate check
+Stage 2: Signal Quality   — NaN ratio < 20%, non-zero variance, ≥ 100 effective dates
+Stage 3: Backtest         — Sharpe, MaxDD, WinRate, Calmar, Profit Factor
+Stage 4: Walk-Forward     — OOS/IS Sharpe ratio ≥ 0.50
+Stage 5: Monte Carlo      — Ruin probability ≤ 20%
+Stage 6: Cost-Adjusted    — Net Sharpe after transaction costs
+Stage 7: Quality Score    — Weighted composite scorer
+```
+
+**Scorer formula:**
+```
+score = 0.30 × sharpe  + 0.20 × sortino + 0.15 × calmar
+      + 0.15 × robustness + 0.10 × stability + 0.10 × profitability
+```
+
+### Alpha Decay Detection
+
+5-state alpha lifecycle machine monitors live performance against backtest baseline:
+
+| Transition | Trigger |
+|------------|---------|
+| ACTIVE → WATCHLIST | Sharpe drops 30% or win rate drops 8pp |
+| ACTIVE → DEGRADED | Sharpe drops 50% or drawdown exceeds 1.5× baseline |
+| WATCHLIST → ACTIVE | Sharpe recovers to 80% of baseline |
+| DEGRADED → PAUSED | Negative Sharpe |
+| PAUSED → RETIRED | Paused ≥ 30 days |
+
+---
+
+## Regime Detection
+
+Four independent detection methods run in parallel and are ensembled for confidence scoring:
+
+| Method | Description |
+|--------|-------------|
+| `rule_based` | Threshold rules on VIX, trend, breadth, volatility |
+| `hmm` | Hidden Markov Model with 4 hidden states |
+| `kmeans` | K-means clustering on rolling feature vectors |
+| `ml` | Gradient-boosted classifier trained on labelled regime history |
+
+**Detected regimes:** `bull_quiet` · `bull_volatile` · `bear_quiet` · `bear_volatile` · `crisis` · `recovery` · `sideways`
+
+```python
+from quant_platform.regime.detector import RegimeDetector
+from quant_platform.regime.router import RegimeRouter
+
+detector = RegimeDetector()
+result = detector.detect(features_dict)   # result.regime, result.confidence
+
+router = RegimeRouter()
+routing = router.route("strat-001", result.regime)
+# routing.allocation_multiplier → 0.0 – 1.5
+```
+
+---
+
+## Trading Safety Guardrails
+
+10 ordered safety checks applied to every live order. All checks are bypassed for `PAPER`, `SHADOW`, and `BACKTEST` modes.
+
+| # | Check | Default Limit |
+|---|-------|---------------|
+| 0 | Global kill switch | — |
+| 1 | Blocked symbols list | — |
+| 2 | Allowed symbols filter | — |
+| 3 | Max order size | 10% of capital |
+| 4 | Max position size (post-fill) | 20% of capital |
+| 5 | Max open positions | 20 |
+| 6 | Max trades per day | 100 |
+| 7 | Daily loss limit | 3% of capital |
+| 8 | Max drawdown limit | 15% |
+| 9 | Leverage limit | 1.0× |
+| 10 | Market hours check | 13:30–20:00 UTC (warning only) |
+
+```python
+from quant_platform.execution.safety import SafetyGuardrails, SafetyConfig
+from quant_platform.execution.safety import enable_kill_switch, kill_switch_active
+
+guardrails = SafetyGuardrails(SafetyConfig(max_daily_loss_pct=0.02))
+result = guardrails.validate("AAPL", "buy", 100, 150.0, context)
+
+enable_kill_switch(reason="Black swan event", by="risk_officer")
+kill_switch_active()  # → True
+```
+
+**Kill switch API:**
+
+| Method | Endpoint |
+|--------|----------|
+| GET | `/api/safety/kill-switch` |
+| POST | `/api/safety/kill-switch/enable` |
+| POST | `/api/safety/kill-switch/disable` |
+| GET | `/api/safety/violations` |
+
+---
+
+## Transaction Cost Engine
+
+Models all components of transaction cost in basis points:
+
+| Component | Default | Formula |
+|-----------|---------|---------|
+| Commission | 5 bps | flat per leg |
+| Spread | 2 bps | half-spread × 2 |
+| Slippage | 3 bps | fixed adverse fill |
+| Market Impact | 10 bps | `notional × bps × √(qty / ADV)` |
+| Borrow Fee | 50 bps/yr | short side only |
+| Funding Rate | 0.5 bps/day | per holding day |
+
+```python
+from quant_platform.execution.costs import TransactionCostEngine, CostConfig
+
+engine = TransactionCostEngine(CostConfig(commission_bps=4.0))
+cost = engine.compute(price=150.0, quantity=500, side="buy",
+                      adv_shares=2_000_000, holding_days=3)
+# cost.total_bps, cost.market_impact_bps, cost.borrow_cost_bps
+```
+
+---
+
+## Broker Abstraction Layer
+
+All order flow passes through a single `ExecutionService` that wires safety → broker → costs:
+
+```
+ExecutionService.submit()
+      │
+      ├──► SafetyGuardrails.validate()     (LIVE mode only)
+      ├──► BrokerAdapter.place_order()     (dispatches to correct broker)
+      └──► TransactionCostEngine.compute() (attaches cost breakdown to result)
+```
+
+Three adapters ship out of the box:
+
+| Adapter | Mode | Behaviour |
+|---------|------|-----------|
+| `PaperBrokerAdapter` | PAPER | Full simulated fills with slippage |
+| `ShadowBrokerAdapter` | SHADOW | Mirrors live data, no real orders |
+| `LiveBrokerStubAdapter` | LIVE | Rejects all orders until a real broker is wired up |
+
+```python
+from quant_platform.execution.adapters import ExecutionService, PaperBrokerAdapter
+
+svc = ExecutionService(adapter=PaperBrokerAdapter())
+result = svc.submit("AAPL", "buy", 100, 150.0, strategy_id="strat-001")
+# result.safety.approved, result.fill, result.cost
+```
+
+---
+
+## Live Readiness Pipeline
+
+7-stage gate that must pass before any strategy is promoted to live trading:
+
+| Stage | Check | Default Threshold |
+|-------|-------|-------------------|
+| 1. Backtest Quality | Sharpe ≥ 1.0, MaxDD ≤ 20% | configurable |
+| 2. Walk-Forward | OOS/IS Sharpe ratio ≥ 0.6 | configurable |
+| 3. Shadow Performance | Shadow Sharpe ≥ 0.5, ≥ 21 days | configurable |
+| 4. Cost Impact | Cost-adjusted Sharpe ≥ 0.3 | configurable |
+| 5. Risk Limits | All position/leverage limits pass | — |
+| 6. Drawdown Tolerance | Live MaxDD ≤ 15% | configurable |
+| 7. Operator Sign-off | Manual approval required | always |
+
+```python
+from quant_platform.execution.readiness import LiveReadinessPipeline
+
+pipeline = LiveReadinessPipeline()
+report = pipeline.evaluate("strat-001", metrics_dict)
+# report.approved_for_live, report.overall_status, report.stage_results
+```
+
+---
+
+## Capital Allocation Engine
+
+Strategy-level allocator (distinct from asset-level `portfolio/constructor.py`) that allocates capital across strategies within a fund.
+
+8 allocation models:
+
+| Model | Description |
+|-------|-------------|
+| `equal_weight` | 1/N across all strategies |
+| `risk_parity` | Equal risk contribution via SLSQP |
+| `hrp` | Hierarchical Risk Parity (correlation-tree linkage) |
+| `max_sharpe` | Maximise portfolio Sharpe (quadratic programming) |
+| `min_variance` | Minimise portfolio variance |
+| `black_litterman` | BL with Sharpe-scaled views and risk-parity equilibrium |
+| `confidence_weighted` | Weight ∝ alpha\_confidence × alpha\_stability × Sharpe |
+| `regime_weighted` | Weight ∝ regime\_suitability × Sharpe |
+
+```python
+from quant_platform.portfolio.allocator import CapitalAllocator, StrategyProfile
+
+profiles = [
+    StrategyProfile("s1", "Momentum", sharpe=1.2, volatility=0.18, regime_suitability=0.8),
+    StrategyProfile("s2", "MeanRev",  sharpe=0.9, volatility=0.12, regime_suitability=0.4),
+]
+
+allocator = CapitalAllocator(method="hrp", total_capital=5_000_000)
+result = allocator.allocate(profiles)
+# result.strategy_weights, result.capital_allocation, result.portfolio_sharpe
+```
+
+---
+
+## Dynamic Position Sizing
+
+6 sizing models with hard drawdown kill and liquidity scaling:
+
+| Model | Logic |
+|-------|-------|
+| `fixed_fractional` | Fixed % of capital per trade |
+| `volatility_target` | Scale to `target_vol / (daily_vol × √252)` |
+| `risk_budget` | `max_loss_per_trade / stop_loss_pct` |
+| `kelly` | `f* = (μ – rf) / σ²` × kelly\_fraction, capped at kelly\_cap |
+| `confidence_weighted` | Base size × signal confidence × regime suitability |
+| `drawdown_adaptive` | Linear ramp from threshold (full size) to full\_stop (zero size) |
+
+```python
+from quant_platform.execution.position_sizer import PositionSizer, SizingConfig, SizingContext
+
+sizer = PositionSizer(SizingConfig(model="volatility_target", target_volatility=0.15))
+result = sizer.size(price=150.0, context=SizingContext(
+    capital=1_000_000, current_drawdown=0.05,
+    daily_vol=0.012, annual_vol=0.19,
+    expected_return=0.18, signal_confidence=0.75,
+    regime_suitability=0.85,
+))
+# result.shares, result.notional, result.position_pct, result.capped
+```
+
+---
+
+## Portfolio Rebalancing
+
+Autonomous rebalancer monitors the live portfolio and generates minimal adjustment plans.
+
+**5 triggers:**
+
+| Trigger | Condition |
+|---------|-----------|
+| `schedule_based` | Weekly (Monday) / Monthly (day 1) / Daily |
+| `risk_based` | Portfolio vol exceeds threshold |
+| `regime_based` | Market regime changes |
+| `performance_based` | Strategy Sharpe drops 30%+ from baseline |
+| `capital_drift` | Actual weights drift > 10% from target |
+
+**6 actions per strategy:**
+
+`increase_allocation` · `decrease_allocation` · `pause_strategy` · `retire_strategy` · `promote_strategy` · `deploy_new_strategy`
+
+```python
+from quant_platform.portfolio.rebalancer import PortfolioRebalancer, RebalancerConfig
+
+rb = PortfolioRebalancer(RebalancerConfig(schedule_frequency="weekly"), total_capital=5_000_000)
+
+triggers = rb.check_triggers(current_weights, portfolio_vol=0.22, regime_changed=True)
+plan = rb.build_plan(profiles, current_weights, trigger=triggers[0])
+# plan.adjustments, plan.total_turnover, plan.estimated_cost, plan.requires_approval
+
+result = rb.apply(plan, approved_by="risk_committee")
+```
+
+---
+
+## Governance Framework
+
+Controls what the autonomous system is permitted to do without human approval.
+
+**Three modes:**
+
+| Mode | Auto-approves |
+|------|--------------|
+| `MANUAL` | Nothing — every action requires human sign-off |
+| `SEMI_AUTONOMOUS` | Promotions, retirements, small rebalances, decay state changes |
+| `FULLY_AUTONOMOUS` | All of the above + live deployments, major rebalances, large capital increases |
+
+**Always requires human approval (in all modes):** kill switch, emergency shutdown, config changes.
+
+```python
+from quant_platform.governance.framework import get_framework, GovernanceMode, ActionType
+
+fw = get_framework()
+fw.set_mode(GovernanceMode.SEMI_AUTONOMOUS, changed_by="operator")
+
+# Submit an action — auto-approved or queued depending on mode
+item = fw.submit(ActionType.ALPHA_PROMOTION, payload={"alpha_id": "a-001"})
+if item.status.value == "auto":
+    execute_promotion()
+
+# Human review
+fw.approve(item_id="...", reviewed_by="pm", notes="Looks good")
+fw.reject(item_id="...", reviewed_by="pm", notes="Wait for regime clarity")
+```
+
+**Governance API:**
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/governance/mode` | Current governance mode |
+| POST | `/api/governance/mode` | Change governance mode |
+| GET | `/api/governance/queue` | Pending approval items |
+| POST | `/api/governance/queue/{id}/approve` | Approve an item |
+| POST | `/api/governance/queue/{id}/reject` | Reject an item |
+| GET | `/api/governance/lifecycle` | All strategy lifecycle records |
+| POST | `/api/governance/lifecycle/{id}/transition` | Force a state transition |
+| POST | `/api/governance/lifecycle/evaluate-all` | Run autonomous evaluation |
+
+---
+
+## WorkerAI Integration
+
+`WorkerAI` is the autonomous research and improvement agent. It can create tasks, generate reports, and propose changes — but all proposals must be approved by `GovernanceFramework` before execution.
+
+**WorkerAI MAY:**
+- Create and manage research tasks
+- Generate structured alpha research reports
+- Submit alpha promotion / retirement requests
+- Create implementation proposals with governance routing
+
+**WorkerAI MAY NOT:**
+- Bypass governance controls
+- Deploy unapproved code or strategies
+- Execute trades without explicit approval
+- Self-approve its own proposals
+
+```python
+from quant_platform.autonomous.worker_ai import WorkerAI, TaskType
+
+ai = WorkerAI()
+
+task = ai.create_task(
+    TaskType.ALPHA_RESEARCH,
+    title="Scan momentum factors in bull regime",
+    priority=3,
+)
+
+report = ai.generate_alpha_research_report(alphas, regime="bull_quiet")
+# report["promotion_candidates"], report["recommendations"]
+
+proposal = ai.create_implementation_proposal(
+    task_id=task.task_id,
+    title="Add decay_linear to momentum factor",
+    proposed_changes=[{"component": "formula.py", "change": "...", "rationale": "..."}],
+    expected_impact={"sharpe_delta": 0.15, "risk_delta": 0.01},
+)
+# proposal.governance_item_id → routed to approval queue automatically
+```
+
+---
+
+## Shadow Trading Engine
+
+Mirrors live market activity with simulated orders — no real capital at risk. Used as the final validation stage before live deployment.
+
+```
+POST /api/shadow/sessions          # Create a new shadow session
+GET  /api/shadow/sessions          # List all sessions
+GET  /api/shadow/sessions/{id}/positions
+GET  /api/shadow/sessions/{id}/pnl
+POST /api/shadow/sessions/{id}/close
+```
+
+---
+
+## API Reference
+
+### All Registered Endpoints
+
+| Prefix | Router | Key Functionality |
+|--------|--------|-------------------|
+| `/api/status` | main | Platform health |
+| `/api/portfolio` | portfolio_router | NAV, positions, equity history |
+| `/api/risk` | quant_router | Risk metrics |
+| `/api/research` | quant_router | Backtest runs, WFO |
+| `/api/factors` | quant_router | Factor scores |
+| `/api/signals` | quant_router | Recent signals |
+| `/api/ml` | quant_router | ML training and predictions |
+| `/api/ai` | quant_router | AI strategy discovery |
+| `/api/regime` | regime_router | Regime detection and routing |
+| `/api/factory` | alpha_factory_router | Alpha registry, lifecycle, decay |
+| `/api/safety` | safety_router | Kill switch, violations, validation |
+| `/api/shadow` | shadow_router | Shadow trading sessions |
+| `/api/readiness` | readiness_router | Live readiness gate pipeline |
+| `/api/allocate` | allocator_router | Strategy-level capital allocation |
+| `/api/rebalance` | rebalancer_router | Rebalancing triggers and plans |
+| `/api/governance` | governance_router | Approval queue, mode, lifecycle |
+| `/api/fund` | fund_router | Fund overview, snapshots, NAV history |
+
+---
+
+## Dashboard
+
+A Next.js web UI with pages for every layer of the platform.
+
+### Pages
+
+| Page | Route | Description |
+|------|-------|-------------|
+| Portfolio Dashboard | `/` | NAV, equity curve, positions, signals, live trading panel |
+| Alpha Rankings | `/alpha` | Top alpha rankings with metric breakdown |
+| Alpha Generator | `/alpha-gen` | Generate new alpha expressions from the DSL |
+| Alpha Library | `/alpha-lib` | Browse and compare all discovered alphas |
+| Alpha Factory | `/alpha-factory` | Full alpha registry with lifecycle badges and score |
+| Regime Detection | `/regime` | Current regime hero card, method comparison, routing panel |
+| Alpha Decay | `/decay` | Decay watchlist, degraded signals, lifecycle override buttons |
+| Fund Overview | `/fund` | Total capital, portfolio Sharpe/vol/DD, NAV sparkline, rebalances |
+| Governance | `/governance` | Mode switcher, pending approval queue, strategy lifecycle table |
+| Research Lab | `/research` | Strategy research and pipeline triggers |
+| Portfolio Builder | `/portfolio` | Asset-level portfolio construction |
+| Strategy Registry | `/registry` | All registered strategies with lifecycle state |
+| Paper Trading | `/paper` | Paper trading sessions and P&L |
+| Live Trading | `/live` | Live order panel with kill switch |
+| Scanner | `/scanner` | Daily universe scanner |
+| Crypto | `/crypto` | Crypto price and analysis |
+| Stocks | `/stocks` | Stocks watchlist with sparklines and overlays |
+| Backtesting Lab | `/backtest` | Full browser-based backtesting (10 strategies, 7 modes) |
+
+### Run
+
+```bash
+cd dashboard
+npm install
+npm run dev          # http://localhost:3000
+```
+
+---
+
+## Database Schema
+
+All state is persisted to a single SQLite file in WAL mode. The schema is auto-migrated on startup.
+
+| Table | Description |
+|-------|-------------|
+| `strategies` | Strategy registry |
+| `backtest_results` | Backtest run outputs |
+| `wfo_results` | Walk-forward fold results |
+| `paper_sessions` | Paper trading sessions |
+| `alpha_candidates` | Discovered alpha expressions |
+| `alpha_backtest_results` | Per-alpha backtest metrics |
+| `factor_scores` | Daily factor ranking snapshots |
+| `regime_detections` | Regime detection history |
+| `shadow_sessions` | Shadow trading sessions |
+| `shadow_orders` | Shadow order records |
+| `shadow_fills` | Shadow fill records |
+| `shadow_positions` | Shadow position snapshots |
+| `shadow_pnl_snapshots` | Shadow P&L history |
+| `safety_violations` | Every safety rule breach logged |
+| `kill_switch_state` | Global kill switch record |
+| `live_readiness_stages` | Per-stage readiness results |
+| `readiness_reports` | Aggregated readiness reports |
+| `strategy_allocations` | Strategy-level capital allocation snapshots |
+| `rebalance_events` | Portfolio rebalance history |
+| `governance_queue` | Approval queue (pending / approved / rejected) |
+| `governance_events` | Mode changes and governance audit log |
+| `fund_snapshots` | Daily fund-level NAV and performance |
+| `worker_tasks` | WorkerAI task queue |
+| `implementation_proposals` | WorkerAI proposals awaiting governance |
+| `strategy_lifecycles` | Current lifecycle state per strategy |
+| `lifecycle_transitions` | Full transition history with reasons |
+
+---
+
+## Strategy Governance API
 
 ```python
 from quant_platform.governance.strategy_governor import StrategyGovernor
@@ -165,7 +717,6 @@ from quant_platform.governance.pipeline import ResearchPipeline
 gov = StrategyGovernor(config)
 pipeline = ResearchPipeline(config, governor=gov)
 
-# Register and promote through stages
 gov.register("strat-001", "RSI Mean Reversion", allocation_pct=0.10)
 pipeline.start_backtesting("strat-001")
 pipeline.evaluate_backtest("strat-001", wfo_result, baseline_result)
@@ -179,8 +730,6 @@ pipeline.deploy_live("strat-001", allocation_pct=0.05)
 
 ## Strategy Research
 
-### Run the full research pipeline
-
 ```python
 from quant_platform.research.strategy_lab import StrategyLab
 from quant_platform.strategies.examples import RSIMeanReversionStrategy
@@ -189,7 +738,6 @@ import yaml
 config = yaml.safe_load(open("quant_platform/config.yaml"))
 lab = StrategyLab(config)
 
-# Fetches data, optimises, runs WFO, runs Monte Carlo, persists all results
 results = lab.run_full_pipeline(
     strategy_class=RSIMeanReversionStrategy,
     symbols=["AAPL", "MSFT", "GOOGL", "NVDA"],
@@ -202,12 +750,10 @@ results = lab.run_full_pipeline(
 
 ## Risk Management
 
-The risk engine computes portfolio-level metrics on each cycle:
-
 | Metric | Detail |
 |--------|--------|
 | VaR (95% / 99%) | Historical value-at-risk |
-| CVaR | Conditional value-at-risk (expected shortfall) |
+| CVaR | Conditional VaR (expected shortfall) |
 | Stress tests | Scenario shocks applied to current positions |
 | Sector exposure | Concentration limits by sector |
 
@@ -220,9 +766,9 @@ report = re.compute(positions, returns_df)
 
 ---
 
-## Portfolio Construction
+## Portfolio Construction (Asset Level)
 
-Five allocation methods, all configurable in `config.yaml`:
+Five allocation methods for building symbol-level portfolios:
 
 | Method | Description |
 |--------|-------------|
@@ -237,34 +783,16 @@ from quant_platform.portfolio.constructor import PortfolioConstructor
 
 pc = PortfolioConstructor(config)
 allocation = pc.allocate(symbols, returns_df)
-# allocation.weights → {"AAPL": 0.18, "MSFT": 0.22, ...}
-
 rebalance_trades = pc.rebalance_trades(allocation, current_weights)
 ```
 
 ---
 
-## Factor Engine
-
-Ranks the investment universe daily across five cross-sectional factors:
-
-| Factor | Signal |
-|--------|--------|
-| Momentum | 12-month minus 1-month return (Jegadeesh-Titman) |
-| Value | Earnings yield (1 / trailing P/E) |
-| Quality | Return on Equity (ROE) |
-| Low Volatility | Inverse 252-day realised volatility |
-| Growth | Year-over-year revenue growth |
-
-All factors are cross-sectionally z-scored and blended into a composite rank. The top N symbols by composite score form the investment universe.
-
----
-
 ## Machine Learning Alpha
 
-An ensemble of XGBoost, LightGBM, and Random Forest trained on 10 price/volume features with walk-forward retraining.
+An ensemble of XGBoost, LightGBM, and Random Forest with walk-forward retraining.
 
-**Features:** 5-day, 20-day, 60-day momentum · 20-day and 60-day volatility · RSI(14) · MACD signal · Bollinger band position · Volume ratio · Distance from 52-week high
+**Features:** 5d / 20d / 60d momentum · 20d / 60d volatility · RSI(14) · MACD signal · Bollinger band position · Volume ratio · Distance from 52-week high
 
 **Output per symbol:** `prob_up`, `confidence`, `expected_return`, `model_agreement`
 
@@ -272,14 +800,11 @@ An ensemble of XGBoost, LightGBM, and Random Forest trained on 10 price/volume f
 
 ## AI Strategy Discovery
 
-Uses Claude to generate, test, and rank novel strategy hypotheses automatically.
-
 ```python
 from quant_platform.ai.research_agent import AIResearchAgent
 
 agent = AIResearchAgent(config, strategy_registry=REGISTRY, lab=lab)
 results = agent.discover(symbols, market_context="High inflation environment", days=756)
-# Returns ranked list of approved/rejected hypotheses with OOS Sharpe scores
 ```
 
 ---
@@ -287,38 +812,6 @@ results = agent.discover(symbols, market_context="High inflation environment", d
 ## Live Trader
 
 A standalone daily trading bot that runs independently of the quant platform.
-
-```
-live_trader/
-├── config.yaml          Universe, strategy, and risk settings
-├── main.py              CLI entry point
-├── runner.py            Daily cycle: fetch → signal → risk → execute → report
-├── cache.py             Intraday price cache
-├── strategies/
-│   ├── base.py
-│   ├── ma_crossover.py
-│   ├── momentum.py
-│   └── rsi_mean_reversion.py
-├── risk/
-│   └── manager.py       Stop-loss, take-profit, drawdown halt
-├── portfolio.py         JSON-backed portfolio state
-├── data/
-│   └── fetcher.py       yfinance + ccxt data fetcher
-├── execution/
-│   ├── paper_broker.py  Simulated fills
-│   └── alpaca_broker.py Alpaca live trading stub
-├── reporter.py          Console + JSON daily report
-├── state/               Auto-created portfolio state
-└── reports/             Auto-created daily reports
-```
-
-### Setup
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r live_trader/requirements.txt
-```
 
 ### Commands
 
@@ -357,19 +850,6 @@ risk:
 
 A lightweight offline backtester for rapid CSV-based strategy exploration.
 
-```
-backtesting_engine/
-├── data/sample_data.csv          AAPL-like OHLCV data (2020)
-├── strategies/
-│   └── moving_average_crossover.py
-├── engine.py                     Core backtest loop
-├── portfolio.py                  Cash and position tracking
-├── metrics.py                    Performance statistics
-└── main.py                       CLI entry point
-```
-
-### Run
-
 ```bash
 cd backtesting_engine
 python3 -m venv venv && source venv/bin/activate
@@ -379,8 +859,6 @@ python main.py                              # Default parameters
 python main.py --csv data/your_data.csv     # Your own OHLCV data
 python main.py --short 5 --long 20 --capital 50000
 ```
-
-### CLI options
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -395,81 +873,10 @@ python main.py --short 5 --long 20 --capital 50000
 
 ---
 
-## Dashboard
-
-A Next.js web UI with three pages — live portfolio monitoring, a stocks watchlist, and a quant research/backtesting lab.
-
-```
-dashboard/
-├── src/app/
-│   ├── page.tsx                 Portfolio dashboard (dark theme, auto-refresh)
-│   ├── stocks/page.tsx          Stocks watchlist with real-time prices and indicators
-│   ├── backtest/page.tsx        Quant research backtesting lab
-│   ├── layout.tsx
-│   ├── globals.css
-│   └── api/
-│       ├── portfolio/route.ts   Reads live_trader/state/portfolio.json
-│       ├── reports/route.ts     Reads live_trader/reports/*.json
-│       └── prices/route.ts      Live price feed (proxies yfinance via backend)
-├── package.json
-├── tailwind.config.ts
-└── next.config.ts
-```
-
-### Run
-
-```bash
-cd dashboard
-npm install
-npm run dev          # http://localhost:3000
-```
-
-### Pages
-
-#### Portfolio Dashboard (`/`)
-
-| Panel | Content |
-|-------|---------|
-| KPI row | Equity, cash %, total return, drawdown, open positions, trades |
-| Equity chart | Area chart of NAV over time |
-| Open positions | Symbol, shares, avg cost, current price, P&L % |
-| Recent trades | Last 10 trades with action badge and reason |
-| Today's decisions | Risk manager actions from the latest run |
-| Strategy signals | Strength bars per symbol |
-
-Auto-refreshes every 30 seconds.
-
-#### Stocks Watchlist (`/stocks`)
-
-Real-time price ticker with pinnable symbols. For each stock:
-- Live price, change, and change % with colour coding
-- Sparkline (intraday price mini-chart)
-- Detailed price chart with selectable overlays: SMA 20, SMA 50, EMA 9, VWAP
-
-#### Quant Research (`/backtest`)
-
-Full browser-based backtesting lab. Supports 10 built-in strategies and 7 analysis modes:
-
-**Strategies:** MA Crossover · RSI Mean Reversion · Bollinger Bands · Momentum · Turtle Trading · Donchian Channel · Supertrend · Connors RSI · VWAP Reversion · ATR Breakout
-
-**Modes:**
-
-| Mode | Description |
-|------|-------------|
-| Single | Backtest one strategy on one symbol; shows equity curve, price series with indicators, and full trade list |
-| Compare | Rank all strategies on a symbol by Sharpe, Sortino, Calmar, CAGR, Profit Factor, or custom |
-| Walk-Forward | Rolling IS/OOS windows with per-fold metrics and aggregate statistics |
-| Portfolio | Multi-asset portfolio backtest (Dual Momentum or Risk Parity) |
-| Auto | Automated parameter sweep across the strategy grid |
-| Rotation | Sector rotation with configurable lookback |
-| Monte Carlo | Bootstrap simulation with confidence bands |
-
----
-
 ## Design Principles
 
 | Principle | Implementation |
-|-----------|---------------|
+|-----------|----------------|
 | No look-ahead bias | Backtester slices `data[:t]` before each signal call |
 | Anti-overfitting | Walk-forward requires OOS Sharpe ≥ 50% of IS Sharpe |
 | Risk-adjusted returns | Sharpe / Sortino / Calmar are primary metrics — win rate is not |
@@ -477,7 +884,9 @@ Full browser-based backtesting lab. Supports 10 built-in strategies and 7 analys
 | Risk-first halting | Hard halt on drawdown and loss limit breach |
 | Statistical rigor | t-test + bootstrap CI before any strategy is promoted |
 | Broker-agnostic | All brokers implement `BaseBroker` — swap with one config line |
-| Audit trail | Every state change and limit breach is logged to SQLite |
+| Governance-constrained AI | WorkerAI cannot bypass approval queue or self-approve |
+| Audit trail | Every state change, limit breach, and governance decision logged to SQLite |
+| WAL mode SQLite | Concurrent reads + writes without locking; all tables auto-migrated on startup |
 
 ---
 

@@ -16,6 +16,17 @@ const RESEARCH_WORKFLOW = [
   { href: '/registry', label: 'Strategy Registry', icon: '◫' },
 ]
 
+const ALPHA_INTELLIGENCE = [
+  { href: '/alpha-factory', label: 'Alpha Factory', icon: '⊛' },
+  { href: '/regime', label: 'Regime Detection', icon: '◈' },
+  { href: '/decay', label: 'Alpha Decay', icon: '⊖' },
+]
+
+const PORTFOLIO_MGMT = [
+  { href: '/fund', label: 'Fund Overview', icon: '◉' },
+  { href: '/governance', label: 'Governance', icon: '⊟' },
+]
+
 const EXECUTION = [
   { href: '/paper', label: 'Paper Trading', icon: '▷' },
   { href: '/live', label: 'Live Trading', icon: '●' },
@@ -73,6 +84,30 @@ export function Sidebar() {
           </div>
           <div className="space-y-0.5">
             {RESEARCH_WORKFLOW.map(item => (
+              <NavItem key={item.href} {...item} />
+            ))}
+          </div>
+        </div>
+
+        {/* Alpha Intelligence */}
+        <div>
+          <div className="px-3 mb-1.5 text-gray-600 text-xs uppercase tracking-widest font-medium">
+            Alpha Intelligence
+          </div>
+          <div className="space-y-0.5">
+            {ALPHA_INTELLIGENCE.map(item => (
+              <NavItem key={item.href} {...item} />
+            ))}
+          </div>
+        </div>
+
+        {/* Portfolio Management */}
+        <div>
+          <div className="px-3 mb-1.5 text-gray-600 text-xs uppercase tracking-widest font-medium">
+            Portfolio Mgmt
+          </div>
+          <div className="space-y-0.5">
+            {PORTFOLIO_MGMT.map(item => (
               <NavItem key={item.href} {...item} />
             ))}
           </div>

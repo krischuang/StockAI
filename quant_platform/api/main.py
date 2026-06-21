@@ -47,9 +47,21 @@ from pydantic import BaseModel
 
 from ..core import cache, database
 from .alpha_gen_router import alpha_gen_router
+from .autonomous_router import autonomous_router
 from .crypto_router import crypto_router
+from .discovery_router import discovery_router
 from .paper_router import paper_router, scanner_router
+from .portfolio_router import portfolio_router
 from .quant_router import quant_router
+from .regime_router import regime_router
+from .alpha_factory_router import router as alpha_factory_router
+from .readiness_router import router as readiness_router
+from .safety_router import router as safety_router
+from .shadow_router import router as shadow_router
+from .allocator_router import router as allocator_router
+from .rebalancer_router import router as rebalancer_router
+from .governance_router import router as governance_router
+from .fund_router import router as fund_router
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +99,22 @@ app.include_router(scanner_router)
 app.include_router(crypto_router)
 app.include_router(quant_router)
 app.include_router(alpha_gen_router)
+# Phase 2 routers
+app.include_router(discovery_router)
+app.include_router(regime_router)
+app.include_router(portfolio_router)
+app.include_router(autonomous_router)
+# Phase 1 — live readiness
+app.include_router(safety_router)
+app.include_router(shadow_router)
+app.include_router(readiness_router)
+# Phase 2 — alpha factory
+app.include_router(alpha_factory_router)
+# Phase 3 — portfolio management & governance
+app.include_router(allocator_router)
+app.include_router(rebalancer_router)
+app.include_router(governance_router)
+app.include_router(fund_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
