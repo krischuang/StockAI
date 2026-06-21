@@ -19,6 +19,10 @@ quant_platform/state/
 *.env
 .env.*
 
+# IBKR credentials — never commit
+.ibkr_secrets.json
+*.ibkr_secrets.json
+
 # OS
 .DS_Store
 Thumbs.db

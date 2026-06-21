@@ -30,3 +30,7 @@ anthropic>=0.28
 # Utilities
 python-dateutil>=2.9
 tqdm>=4.66
+
+# Testing
+pytest>=8.0
+pytest-asyncio>=0.23
