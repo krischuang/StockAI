@@ -1,0 +1,440 @@
+"""
+IBKR Client Portal API router — /api/ibkr
+
+All order placement is routed through ExecutionService so that SafetyGuardrails,
+TransactionCostEngine, and the unified BrokerAdapter abstraction are always applied.
+
+No route in this module accesses adapter._ibkr, adapter._broker(), or any private
+broker/client fields.  All broker interaction goes through the public adapter API.
+
+Endpoints
+─────────
+GET  /api/ibkr/health                  Gateway reachability + auth status
+GET  /api/ibkr/account                 Account summary (NAV, cash, buying power)
+GET  /api/ibkr/account/pnl             Daily + unrealized + realized P&L
+GET  /api/ibkr/positions               All open positions
+GET  /api/ibkr/orders                  All open orders
+POST /api/ibkr/orders                  Place a new order (via ExecutionService)
+DELETE /api/ibkr/orders/{id}           Cancel an order
+DELETE /api/ibkr/orders                Cancel all open orders
+GET  /api/ibkr/price/{symbol}          Last traded price
+POST /api/ibkr/tickle                  Manually keep the session alive
+GET  /api/ibkr/executions              Execution audit trail
+GET  /api/ibkr/status                  Full IBKR + system health summary
+GET  /api/ibkr/reconciliation          Run or fetch PnL reconciliation
+"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from ..core import database
+from ..execution.adapters import ExecutionService, IBKRPaperBrokerAdapter
+from ..execution.brokers.ibkr import (
+    IBKRAuthError,
+    IBKRClientError,
+    IBKRPaperBroker,
+    load_secrets,
+)
+from ..execution.brokers.base import OrderSide, OrderStatus, OrderType
+from ..execution.reconciliation import ReconciliationService
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/ibkr", tags=["ibkr"])
+
+
+# ── Shared singletons (lazy-initialised, module-level) ────────────────────────
+# _adapter owns the IBKRPaperBroker (and its tickle thread).
+# _svc wraps the adapter with SafetyGuardrails + TransactionCostEngine.
+# All order placement MUST go through _svc.
+# No route may call adapter._ibkr or adapter._broker() directly.
+
+_adapter: IBKRPaperBrokerAdapter | None = None
+_svc: ExecutionService | None = None
+
+
+def _get_adapter() -> IBKRPaperBrokerAdapter:
+    global _adapter
+    if _adapter is None:
+        secrets = load_secrets()
+        try:
+            secrets.validate()
+        except ValueError as exc:
+            raise HTTPException(503, f"IBKR not configured: {exc}")
+        _adapter = IBKRPaperBrokerAdapter(secrets=secrets)
+    return _adapter
+
+
+def _get_service() -> ExecutionService:
+    global _svc
+    if _svc is None:
+        _svc = ExecutionService(_get_adapter())
+    return _svc
+
+
+# ── Request / response models ─────────────────────────────────────────────────
+
+class PlaceOrderRequest(BaseModel):
+    symbol:      str
+    side:        str = Field(..., pattern="^(buy|sell|BUY|SELL)$")
+    quantity:    float = Field(..., gt=0)
+    order_type:  str = Field("market", pattern="^(market|limit|stop|stop_limit)$")
+    limit_price: float | None = None
+    stop_price:  float | None = None
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
+
+@router.get("/health")
+def health_check():
+    """
+    Checks:
+      1. Gateway is reachable at the configured URL
+      2. Session is authenticated
+      3. Paper account is accessible
+    """
+    try:
+        return _get_adapter().health()
+    except HTTPException as exc:
+        return {
+            "reachable": False,
+            "authenticated": False,
+            "accounts": [],
+            "paper_only": True,
+            "error": exc.detail,
+        }
+    except Exception as exc:
+        return {
+            "reachable": False,
+            "authenticated": False,
+            "accounts": [],
+            "paper_only": True,
+            "error": str(exc),
+        }
+
+
+# ── Account ───────────────────────────────────────────────────────────────────
+
+@router.get("/account")
+def get_account():
+    """Account summary: NAV, cash, buying power, number of positions."""
+    try:
+        account = _get_adapter().get_account()
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return {
+        "broker":        account.broker,
+        "equity":        account.equity,
+        "cash":          account.cash,
+        "buying_power":  account.buying_power,
+        "num_positions": account.num_positions,
+        "currency":      account.currency,
+    }
+
+
+@router.get("/account/pnl")
+def get_pnl():
+    """Daily P&L, unrealized P&L, and realized P&L from the gateway."""
+    try:
+        return _get_adapter().get_pnl()
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+
+
+# ── Positions ─────────────────────────────────────────────────────────────────
+
+@router.get("/positions")
+def get_positions():
+    """All open positions with market value and unrealized P&L."""
+    try:
+        positions = _get_adapter().get_all_positions()
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return [
+        {
+            "symbol":             p.symbol,
+            "quantity":           p.quantity,
+            "avg_cost":           p.avg_cost,
+            "market_value":       p.market_value,
+            "unrealised_pnl":     p.unrealised_pnl,
+            "unrealised_pnl_pct": round(p.unrealised_pnl_pct * 100, 2),
+        }
+        for p in positions
+    ]
+
+
+# ── Orders ────────────────────────────────────────────────────────────────────
+
+@router.get("/orders")
+def get_orders():
+    """All open (pending / partial) orders."""
+    try:
+        orders = _get_adapter().get_open_orders()
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return [
+        {
+            "order_id":       o.order_id,
+            "symbol":         o.symbol,
+            "side":           o.side.value,
+            "order_type":     o.order_type.value,
+            "quantity":       o.quantity,
+            "filled_qty":     o.filled_quantity,
+            "avg_fill_price": o.avg_fill_price,
+            "limit_price":    o.limit_price,
+            "status":         o.status.value,
+            "submitted_at":   o.submitted_at,
+        }
+        for o in orders
+    ]
+
+
+@router.post("/orders")
+def place_order(req: PlaceOrderRequest):
+    """
+    Place a paper order via IBKR Client Portal Gateway.
+
+    The order is submitted through ExecutionService, which enforces:
+      - SafetyGuardrails (kill switch, blocked symbols, position limits, etc.)
+      - TransactionCostEngine (cost breakdown attached to fills)
+      - IBKRPaperBrokerAdapter → IBKRPaperBroker (actual gateway submission)
+
+    Returns 422 if the order is rejected by the safety layer.
+    Returns 502 if the IBKR gateway rejects the order.
+    """
+    adapter = _get_adapter()
+    svc = _get_service()
+
+    # Best-effort price estimate for safety-check calculations.
+    price_estimate: float = req.limit_price or req.stop_price or 0.0
+    if price_estimate == 0.0:
+        try:
+            price_estimate = adapter.get_latest_price(req.symbol.upper()) or 0.0
+        except Exception:
+            price_estimate = 0.0
+
+    result = svc.submit(
+        symbol=req.symbol.upper(),
+        side=req.side.lower(),
+        quantity=req.quantity,
+        price=price_estimate,
+        order_type=req.order_type.lower(),
+        limit_price=req.limit_price,
+        stop_price=req.stop_price,
+    )
+
+    if not result.safety.approved:
+        raise HTTPException(422, result.safety.rejection_reason)
+
+    order = result.order
+    if order.status == OrderStatus.REJECTED:
+        raise HTTPException(502, order.notes or "Order rejected by IBKR gateway")
+
+    return {
+        "order_id":        order.order_id,
+        "symbol":          order.symbol,
+        "side":            order.side.value,
+        "order_type":      order.order_type.value,
+        "quantity":        order.quantity,
+        "status":          order.status.value,
+        "submitted_at":    order.submitted_at,
+        "notes":           order.notes,
+        "safety_warnings": result.safety.warnings,
+    }
+
+
+@router.delete("/orders/{order_id}")
+def cancel_order(order_id: str):
+    """Cancel a specific open order by order ID."""
+    try:
+        success = _get_service().cancel(order_id)
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    if not success:
+        raise HTTPException(404, f"Order {order_id} not found or already filled/cancelled")
+    return {"cancelled": True, "order_id": order_id}
+
+
+@router.delete("/orders")
+def cancel_all_orders():
+    """Cancel all open orders."""
+    try:
+        n = _get_service().cancel_all()
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return {"cancelled_count": n}
+
+
+# ── Market data ───────────────────────────────────────────────────────────────
+
+@router.get("/price/{symbol}")
+def get_price(symbol: str):
+    """Last traded price for a symbol (via IBKR market data snapshot)."""
+    try:
+        price = _get_adapter().get_latest_price(symbol.upper())
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    if price is None:
+        raise HTTPException(404, f"No price data available for {symbol}")
+    return {"symbol": symbol.upper(), "price": price}
+
+
+# ── Execution audit ───────────────────────────────────────────────────────────
+
+@router.get("/executions")
+def get_executions(limit: int = 100, symbol: str | None = None):
+    """Recent order execution audit trail (every attempt, approved or rejected)."""
+    return database.get_execution_audit(limit=limit, symbol=symbol)
+
+
+# ── Session ───────────────────────────────────────────────────────────────────
+
+@router.post("/tickle")
+def tickle():
+    """Manually send a tickle to keep the IBKR session alive."""
+    try:
+        result = _get_adapter().tickle()
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return {"tickled": True, "response": result}
+
+
+# ── IBKR connection status dashboard ─────────────────────────────────────────
+
+@router.get("/status")
+def get_ibkr_status():
+    """
+    Full IBKR Paper connection and system health summary.
+
+    Returns a snapshot suitable for a supervisor dashboard:
+      - Connection and authentication status
+      - Account ID (must be a DU paper account)
+      - Recent execution attempts
+      - Recent safety rejections
+      - Recent reconciliation warnings
+      - Paper runner state
+      - live_trading_enabled is always false
+    """
+    status: dict = {
+        "live_trading_enabled": False,   # live trading is NOT enabled
+        "connected": False,
+        "authenticated": False,
+        "account_id": "",
+        "paper_only": True,
+        "open_positions": [],
+        "open_orders_count": 0,
+        "recent_executions": [],
+        "recent_safety_rejections": [],
+        "recent_reconciliation_warnings": [],
+        "paper_runner": None,
+        "error": None,
+    }
+
+    try:
+        adapter = _get_adapter()
+        status["account_id"] = adapter.account_id
+
+        health = adapter.health()
+        status["connected"] = health.get("reachable", False)
+        status["authenticated"] = health.get("authenticated", False)
+
+        if status["connected"]:
+            try:
+                positions = adapter.get_all_positions()
+                status["open_positions"] = [
+                    {"symbol": p.symbol, "quantity": p.quantity,
+                     "market_value": p.market_value}
+                    for p in positions
+                ]
+                orders = adapter.get_open_orders()
+                status["open_orders_count"] = len(orders)
+            except Exception as exc:
+                status["error"] = f"positions/orders: {exc}"
+
+    except HTTPException as exc:
+        status["error"] = exc.detail
+    except Exception as exc:
+        status["error"] = str(exc)
+
+    # Recent executions
+    try:
+        status["recent_executions"] = database.get_execution_audit(limit=10)
+    except Exception:
+        pass
+
+    # Recent safety rejections
+    try:
+        all_recent = database.get_execution_audit(limit=200)
+        status["recent_safety_rejections"] = [
+            r for r in all_recent if not r.get("safety_approved")
+        ][:10]
+    except Exception:
+        pass
+
+    # Recent unresolved reconciliation warnings
+    try:
+        status["recent_reconciliation_warnings"] = database.get_reconciliation_warnings(
+            unresolved_only=True, limit=10
+        )
+    except Exception:
+        pass
+
+    # Paper runner state
+    try:
+        runner_id = "paper_runner_1"
+        hb = database.get_latest_runner_heartbeat(runner_id)
+        if hb:
+            status["paper_runner"] = {
+                "runner_id": runner_id,
+                "status": hb.get("status"),
+                "last_heartbeat": hb.get("timestamp"),
+                "pnl_snapshot": hb.get("pnl_snapshot"),
+                "last_error": hb.get("last_error") or None,
+            }
+    except Exception:
+        pass
+
+    return status
+
+
+# ── PnL reconciliation ────────────────────────────────────────────────────────
+
+@router.get("/reconciliation")
+def get_reconciliation(run: bool = False, limit: int = 10):
+    """
+    Fetch recent reconciliation runs, or trigger a new one with ?run=true.
+
+    A reconciliation compares the system execution audit against IBKR paper
+    account positions.  Critical mismatches block live-readiness promotion.
+    """
+    if run:
+        try:
+            adapter = _get_adapter()
+            svc = ReconciliationService()
+            report = svc.run(adapter)
+            return {
+                "triggered": True,
+                "report": report.to_dict(),
+                "history": database.get_reconciliation_runs(limit=limit),
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, f"Reconciliation failed: {exc}")
+
+    return {
+        "triggered": False,
+        "report": None,
+        "history": database.get_reconciliation_runs(limit=limit),
+    }

@@ -46,6 +46,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ..core import cache, database
+from ..execution.safety import load_kill_switch_from_db
 from .alpha_gen_router import alpha_gen_router
 from .autonomous_router import autonomous_router
 from .crypto_router import crypto_router
@@ -62,6 +63,7 @@ from .allocator_router import router as allocator_router
 from .rebalancer_router import router as rebalancer_router
 from .governance_router import router as governance_router
 from .fund_router import router as fund_router
+from .ibkr_router import router as ibkr_router
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,7 @@ async def lifespan(app: FastAPI):
     if config_path.exists():
         _CONFIG = yaml.safe_load(config_path.read_text())
         database.init(_CONFIG["platform"]["database"])
+        load_kill_switch_from_db()
         logger.info("Platform initialised from %s", config_path)
     yield
 
@@ -115,6 +118,8 @@ app.include_router(allocator_router)
 app.include_router(rebalancer_router)
 app.include_router(governance_router)
 app.include_router(fund_router)
+# IBKR Client Portal integration (paper accounts only)
+app.include_router(ibkr_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
