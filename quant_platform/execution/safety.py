@@ -34,14 +34,14 @@ logger = logging.getLogger(__name__)
 
 # ── Kill switch (in-memory singleton, persisted to DB on change) ──────────────
 
-_KILL_SWITCH_ENABLED: bool = False      # True = all LIVE orders blocked
+_KILL_SWITCH_ENABLED: bool = False      # True = all orders blocked in ALL modes
 
 
 def enable_kill_switch(reason: str = "", by: str = "system") -> None:
     global _KILL_SWITCH_ENABLED
     _KILL_SWITCH_ENABLED = True
     database.set_kill_switch(enabled=True, reason=reason, changed_by=by)
-    logger.critical("KILL SWITCH ENABLED — all live orders blocked. Reason: %s", reason)
+    logger.critical("KILL SWITCH ENABLED — all orders blocked in all modes. Reason: %s", reason)
 
 
 def disable_kill_switch(by: str = "system") -> None:
@@ -53,6 +53,23 @@ def disable_kill_switch(by: str = "system") -> None:
 
 def kill_switch_active() -> bool:
     return _KILL_SWITCH_ENABLED
+
+
+def load_kill_switch_from_db() -> None:
+    """Restore kill switch state from the database on API startup."""
+    global _KILL_SWITCH_ENABLED
+    try:
+        state = database.get_kill_switch_state()
+        _KILL_SWITCH_ENABLED = bool(state.get("enabled", 0))
+        if _KILL_SWITCH_ENABLED:
+            logger.critical(
+                "Kill switch restored from DB — all orders blocked. Reason: %s",
+                state.get("reason", ""),
+            )
+        else:
+            logger.info("Kill switch state loaded from DB: disabled")
+    except Exception as exc:
+        logger.warning("Could not load kill switch state from DB: %s", exc)
 
 
 # ── Data structures ───────────────────────────────────────────────────────────
@@ -79,10 +96,19 @@ class SafetyConfig:
     market_open_utc: str = "13:30"          # NYSE open
     market_close_utc: str = "20:00"         # NYSE close
 
+    # Mode enforcement — which trading modes get safety checks applied.
+    # Default: all modes (PAPER, SHADOW, LIVE) so safety is never bypassed in dev/test.
+    enforce_for_modes: list[TradingMode] = field(
+        default_factory=lambda: [TradingMode.PAPER, TradingMode.SHADOW, TradingMode.LIVE]
+    )
+
     @classmethod
     def from_dict(cls, d: dict) -> "SafetyConfig":
         valid = {k for k in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in d.items() if k in valid})
+        filtered = {k: v for k, v in d.items() if k in valid}
+        if "enforce_for_modes" in filtered and isinstance(filtered["enforce_for_modes"], list):
+            filtered["enforce_for_modes"] = [TradingMode(m) for m in filtered["enforce_for_modes"]]
+        return cls(**filtered)
 
 
 @dataclass
@@ -143,20 +169,20 @@ class SafetyGuardrails:
     ) -> SafetyResult:
         """
         Run all safety checks. Returns SafetyResult.
-        For LIVE mode, rejected orders are persisted to the violations log.
+        Rejected orders are persisted to the violations log for all enforced modes.
         """
         violations: list[str] = []
         warnings: list[str] = []
 
-        # 0. Kill switch — overrides everything
-        if _KILL_SWITCH_ENABLED and context.mode == TradingMode.LIVE:
-            violations.append("Global kill switch is active — all live orders blocked")
+        # 0. Kill switch — blocks ALL modes regardless of enforce_for_modes config
+        if _KILL_SWITCH_ENABLED:
+            violations.append("Global kill switch is active — all orders blocked")
             self._log_violation(symbol, side, quantity, price, violations, strategy_id, context.mode)
             return SafetyResult(approved=False, violations=violations)
 
-        # Only apply guardrails to LIVE orders
-        # Paper/Shadow/Backtest bypass (they have their own limits)
-        if context.mode != TradingMode.LIVE:
+        # Only apply guardrails to modes that are explicitly configured for enforcement.
+        # Default: LIVE only.  Paper/Shadow can be added via SafetyConfig.enforce_for_modes.
+        if context.mode not in self.cfg.enforce_for_modes:
             return SafetyResult(approved=True)
 
         order_value = price * quantity
