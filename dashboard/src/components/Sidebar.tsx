@@ -29,6 +29,8 @@ const PORTFOLIO_MGMT = [
 
 const EXECUTION = [
   { href: '/paper', label: 'Paper Trading', icon: '▷' },
+  { href: '/ibkr', label: 'IBKR Paper', icon: '⬡' },
+  { href: '/supervisor', label: 'Supervisor', icon: '⊡' },
   { href: '/live', label: 'Live Trading', icon: '●' },
 ]
 
