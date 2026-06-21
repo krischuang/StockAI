@@ -26,6 +26,8 @@ def init(path: str | Path) -> None:
         _upgrade_schema_p3(conn)
         _upgrade_schema_ibkr(conn)
         _upgrade_schema_ibkr_v2(conn)
+        _upgrade_schema_sd(conn)
+        _upgrade_schema_sd_v2(conn)
 
 
 @contextmanager
@@ -2875,3 +2877,210 @@ def count_critical_reconciliation_mismatches() -> int:
             "SELECT COUNT(*) as n FROM reconciliation_warnings WHERE severity='critical' AND resolved=0",
         ).fetchone()
     return int(row["n"]) if row else 0
+
+
+# ── Strategy Discovery ────────────────────────────────────────────────────────
+
+def _upgrade_schema_sd(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS sd_runs (
+            id           TEXT PRIMARY KEY,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            n_generated  INTEGER NOT NULL DEFAULT 0,
+            n_passed     INTEGER NOT NULL DEFAULT 0,
+            started_at   TEXT NOT NULL,
+            completed_at TEXT,
+            config       TEXT,
+            error        TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS strategy_candidates (
+            id               TEXT PRIMARY KEY,
+            run_id           TEXT,
+            name             TEXT NOT NULL,
+            universe         TEXT NOT NULL,
+            factors          TEXT NOT NULL,
+            rules            TEXT NOT NULL,
+            template         TEXT NOT NULL,
+            params           TEXT,
+            status           TEXT NOT NULL DEFAULT 'GENERATED',
+            created_at       TEXT NOT NULL,
+            -- Aggregate full-period metrics
+            total_return     REAL,
+            cagr             REAL,
+            max_drawdown     REAL,
+            sharpe           REAL,
+            sortino          REAL,
+            win_rate         REAL,
+            profit_factor    REAL,
+            num_trades       INTEGER,
+            avg_trade_duration REAL,
+            -- Period-level results (JSON)
+            train_metrics    TEXT,
+            val_metrics      TEXT,
+            oos_metrics      TEXT,
+            -- Filter results
+            filter_passed    INTEGER NOT NULL DEFAULT 0,
+            rejection_reasons TEXT,
+            pass_reasons     TEXT,
+            -- Ranking
+            ranking_score    REAL,
+            score_breakdown  TEXT,
+            rank             INTEGER,
+            -- Equity curve (JSON array of {date, value})
+            equity_curve     TEXT,
+            -- Multi-stock
+            n_stocks_tested  INTEGER NOT NULL DEFAULT 0,
+            passing_stocks   TEXT,
+            recent_3m_return REAL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sc_run_id ON strategy_candidates(run_id);
+        CREATE INDEX IF NOT EXISTS idx_sc_status  ON strategy_candidates(status);
+        CREATE INDEX IF NOT EXISTS idx_sc_rank    ON strategy_candidates(ranking_score DESC);
+    """)
+
+
+def _upgrade_schema_sd_v2(conn: sqlite3.Connection) -> None:
+    """Add full_metrics and period_metrics convenience columns to strategy_candidates."""
+    for col, defn in (
+        ("full_metrics",   "TEXT"),
+        ("period_metrics", "TEXT"),
+    ):
+        _add_column_if_missing(conn, "strategy_candidates", col, defn)
+
+
+def create_sd_run(run_id: str, config: str = "") -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO sd_runs(id, status, started_at, config) VALUES(?,?,?,?)",
+            (run_id, "pending", datetime.utcnow().isoformat(), config),
+        )
+
+
+def update_sd_run(run_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        vals = list(fields.values()) + [run_id]
+        conn.execute(f"UPDATE sd_runs SET {set_clause} WHERE id=?", vals)
+
+
+def get_sd_runs(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sd_runs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def save_strategy_candidate(data: dict) -> None:
+    cols = list(data.keys())
+    vals = list(data.values())
+    placeholders = ", ".join("?" * len(cols))
+    col_str = ", ".join(cols)
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR REPLACE INTO strategy_candidates ({col_str}) VALUES ({placeholders})",
+            vals,
+        )
+
+
+def update_strategy_candidate_rank(candidate_id: str, rank: int | None, score: float | None) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE strategy_candidates SET rank=?, ranking_score=? WHERE id=?",
+            (rank, score, candidate_id),
+        )
+
+
+def set_strategy_candidate_status(candidate_id: str, status: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE strategy_candidates SET status=? WHERE id=?",
+            (status, candidate_id),
+        )
+
+
+def get_strategy_candidates(
+    run_id:      str | None = None,
+    status:      str | None = None,
+    universe:    str | None = None,
+    template:    str | None = None,
+    passed_only: bool       = False,
+    limit:       int        = 200,
+    offset:      int        = 0,
+) -> list[dict]:
+    conditions, params = [], []
+    if run_id:
+        conditions.append("run_id=?");    params.append(run_id)
+    if status:
+        conditions.append("status=?");    params.append(status)
+    if universe:
+        conditions.append("universe=?");  params.append(universe)
+    if template:
+        conditions.append("template=?");  params.append(template)
+    if passed_only:
+        conditions.append("filter_passed=1")
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM strategy_candidates {where} "
+            f"ORDER BY ranking_score DESC NULLS LAST LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_strategy_candidate(candidate_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_candidates WHERE id=?", (candidate_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_top_strategy_candidates(n: int = 10, run_id: str | None = None) -> list[dict]:
+    conditions = ["filter_passed=1"]
+    params: list = []
+    if run_id:
+        conditions.append("run_id=?");  params.append(run_id)
+    where = "WHERE " + " AND ".join(conditions)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM strategy_candidates {where} "
+            f"ORDER BY ranking_score DESC NULLS LAST LIMIT ?",
+            params + [n],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_sd_stats(run_id: str | None = None) -> dict:
+    conditions, params = [], []
+    if run_id:
+        conditions.append("run_id=?"); params.append(run_id)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        row = conn.execute(
+            f"""SELECT
+                COUNT(*)                                         AS total,
+                SUM(filter_passed)                              AS passed,
+                COUNT(*) - SUM(filter_passed)                   AS failed,
+                AVG(CASE WHEN filter_passed=1 THEN sharpe END)  AS avg_sharpe,
+                AVG(CASE WHEN filter_passed=1 THEN cagr   END)  AS avg_cagr,
+                MAX(CASE WHEN filter_passed=1 THEN ranking_score END) AS top_score
+            FROM strategy_candidates {where}""",
+            params,
+        ).fetchone()
+        run_row = conn.execute(
+            "SELECT * FROM sd_runs ORDER BY started_at DESC LIMIT 1"
+            if not run_id else
+            "SELECT * FROM sd_runs WHERE id=?",
+            [] if not run_id else [run_id],
+        ).fetchone()
+
+    stats = dict(row) if row else {}
+    if run_row:
+        stats["run"] = _row_to_dict(run_row)
+    return stats

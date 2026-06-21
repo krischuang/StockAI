@@ -31,6 +31,13 @@ import json
 import logging
 import math
 import sys
+from pathlib import Path as _Path
+
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(_Path(__file__).parents[2] / ".env")
+except ImportError:
+    pass
 import traceback
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -64,6 +71,7 @@ from .rebalancer_router import router as rebalancer_router
 from .governance_router import router as governance_router
 from .fund_router import router as fund_router
 from .ibkr_router import router as ibkr_router
+from .strategy_discovery_router import router as strategy_discovery_router
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +128,8 @@ app.include_router(governance_router)
 app.include_router(fund_router)
 # IBKR Client Portal integration (paper accounts only)
 app.include_router(ibkr_router)
+# Strategy Discovery — automated generation, backtest, filter, rank
+app.include_router(strategy_discovery_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────

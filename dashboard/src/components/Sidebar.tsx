@@ -9,6 +9,7 @@ const WORKFLOW = [
 
 const RESEARCH_WORKFLOW = [
   { href: '/research', label: 'Research Lab', icon: '⚗' },
+  { href: '/strategy-discovery', label: 'Strategy Discovery', icon: '⊕' },
   { href: '/alpha', label: 'Alpha Rankings', icon: '◎' },
   { href: '/alpha-gen', label: 'Alpha Generator', icon: '⚙' },
   { href: '/alpha-lib', label: 'Alpha Library', icon: '◧' },
