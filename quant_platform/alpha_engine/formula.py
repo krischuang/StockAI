@@ -21,33 +21,64 @@ from dataclasses import dataclass, field
 
 #  name → list of valid windows (None = no window param)
 FACTOR_WINDOWS: dict[str, list[int] | None] = {
-    "close":         None,
-    "open":          None,
-    "high":          None,
-    "low":           None,
-    "volume":        None,
-    "returns":       None,
-    "volume_change": None,
-    "momentum":      [5, 10, 20, 60, 120],
-    "volatility":    [10, 20, 60],
-    "rsi":           [14],
-    "ma_dist":       [10, 20, 50],
+    # Price
+    "close":          None,
+    "open":           None,
+    "high":           None,
+    "low":            None,
+    # Return
+    "returns":        None,
+    # Volume
+    "volume":         None,
+    "volume_change":  None,
+    # Volatility
+    "volatility":     [10, 20, 60],
+    # ATR
+    "atr":            [7, 14, 21],
+    # RSI
+    "rsi":            [7, 14, 21],
+    # Momentum
+    "momentum":       [5, 10, 20, 60, 120],
+    # Moving Average distance
+    "ma_dist":        [10, 20, 50],
+    # VWAP deviation
+    "vwap_dev":       [5, 10, 20],
+    # Market Breadth (% stocks above MA, cross-sectional)
+    "market_breadth": [20, 50, 200],
+    # Liquidity (dollar volume proxy)
+    "liquidity":      None,
+    # Drawdown (rolling max drawdown)
+    "drawdown":          [20, 60],
+    # Trend (linear regression slope over window)
+    "trend":             [10, 20, 60],
+    # Relative Strength vs universe (stock return / mean universe return)
+    "relative_strength": [5, 10, 20, 60],
+    # Mean Reversion (negative z-score of N-day return — oversold = positive signal)
+    "mean_reversion":    [5, 10, 20],
 }
 
 FACTOR_NAMES: frozenset[str] = frozenset(FACTOR_WINDOWS.keys())
 
 FACTOR_DESCRIPTIONS: dict[str, str] = {
-    "close":         "Closing price",
-    "open":          "Opening price",
-    "high":          "Daily high",
-    "low":           "Daily low",
-    "volume":        "Volume",
-    "returns":       "1-day return",
-    "volume_change": "1-day volume change",
-    "momentum":      "N-day price return",
-    "volatility":    "N-day realised vol",
-    "rsi":           "Relative Strength Index",
-    "ma_dist":       "Distance from N-day moving average",
+    "close":             "Closing price",
+    "open":              "Opening price",
+    "high":              "Daily high",
+    "low":               "Daily low",
+    "returns":           "1-day return",
+    "volume":            "Volume",
+    "volume_change":     "1-day volume change",
+    "volatility":        "N-day realised vol",
+    "atr":               "Average True Range over N days",
+    "rsi":               "Relative Strength Index",
+    "momentum":          "N-day price return",
+    "ma_dist":           "Distance from N-day moving average",
+    "vwap_dev":          "Deviation from N-day rolling VWAP",
+    "market_breadth":    "Fraction of universe above N-day MA (cross-sectional)",
+    "liquidity":         "Dollar volume (close × volume)",
+    "drawdown":          "Rolling max drawdown over N days",
+    "trend":             "Linear regression slope of price over N days (sign = direction)",
+    "relative_strength": "N-day return of stock relative to equal-weight universe average",
+    "mean_reversion":    "Negative z-score of N-day return (high = oversold)",
 }
 
 # ── Operator definitions ──────────────────────────────────────────────────────
@@ -63,12 +94,14 @@ OPERATOR_DEFS: dict[str, OpDef] = {
     # Cross-sectional — no window
     "rank":     OpDef(1, None, "Cross-sectional percentile rank (0–1)", 3.0),
     "zscore":   OpDef(1, None, "Cross-sectional z-score", 2.0),
-    "neg":      OpDef(1, None, "Negate",   1.0),
+    "neg":      OpDef(1, None, "Negate", 1.0),
     "abs":      OpDef(1, None, "Absolute value", 0.5),
     "sign":     OpDef(1, None, "Sign (+1/0/−1)", 0.5),
     # Time-series — unary with window
     "ts_mean":  OpDef(1, [5, 10, 20, 40], "Rolling mean", 2.5),
     "ts_std":   OpDef(1, [5, 10, 20, 40], "Rolling std", 1.5),
+    "ts_max":   OpDef(1, [5, 10, 20, 40], "Rolling maximum", 1.2),
+    "ts_min":   OpDef(1, [5, 10, 20, 40], "Rolling minimum", 1.2),
     "ts_delta": OpDef(1, [1, 5, 10, 20],  "x − x.shift(n)", 2.0),
     "ts_sum":   OpDef(1, [5, 10, 20],     "Rolling sum", 1.0),
     "delay":    OpDef(1, [1, 5, 10],      "Lag by n days", 0.8),
@@ -78,7 +111,9 @@ OPERATOR_DEFS: dict[str, OpDef] = {
     "multiply": OpDef(2, None, "x × y", 1.5),
     "divide":   OpDef(2, None, "x / y (safe)", 0.8),
     # Binary time-series
-    "ts_corr":  OpDef(2, [10, 20, 30], "Rolling correlation", 1.2),
+    "ts_corr":      OpDef(2, [10, 20, 30], "Rolling correlation", 1.2),
+    # Linear decay rolling sum: recent observations weighted more (weight = i+1)
+    "decay_linear": OpDef(1, [5, 10, 20, 30], "Linear-decay weighted sum", 2.0),
 }
 
 OPERATOR_NAMES: frozenset[str] = frozenset(OPERATOR_DEFS.keys())

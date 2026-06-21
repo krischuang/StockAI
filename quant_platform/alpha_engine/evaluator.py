@@ -80,6 +80,60 @@ class AlphaEvaluator:
             mp = max(5, n // 2)
             ma = c.rolling(n, min_periods=mp).mean()
             return c / ma.replace(0, np.nan) - 1
+        if name == "atr":
+            n = w or 14
+            h = self._wide.get("high", c)
+            lo = self._wide.get("low", c)
+            tr = pd.concat([h - lo, (h - c.shift()).abs(), (lo - c.shift()).abs()], axis=1
+                           ).max(axis=1) if not h.empty else (h - lo)
+            # tr is a Series; we need per-symbol ATR
+            h_w = self._wide.get("high", c)
+            lo_w = self._wide.get("low", c)
+            c_shift = c.shift(1)
+            tr_df = pd.DataFrame({
+                sym: pd.concat([
+                    (h_w[sym] - lo_w[sym]).abs(),
+                    (h_w[sym] - c_shift[sym]).abs(),
+                    (lo_w[sym] - c_shift[sym]).abs(),
+                ], axis=1).max(axis=1)
+                for sym in c.columns
+                if sym in h_w.columns and sym in lo_w.columns
+            }, index=c.index)
+            return tr_df.rolling(n, min_periods=max(3, n // 2)).mean()
+        if name == "vwap_dev":
+            n = w or 10
+            mp = max(3, n // 2)
+            typ = (self._wide.get("high", c) + self._wide.get("low", c) + c) / 3.0
+            vwap = (typ * v).rolling(n, min_periods=mp).sum() / v.rolling(n, min_periods=mp).sum().replace(0, np.nan)
+            return c / vwap.replace(0, np.nan) - 1
+        if name == "liquidity":
+            return c * v
+        if name == "drawdown":
+            n = w or 20
+            mp = max(5, n // 2)
+            rolling_max = c.rolling(n, min_periods=mp).max()
+            return (c - rolling_max) / rolling_max.replace(0, np.nan)
+        if name == "market_breadth":
+            n = w or 50
+            mp = max(5, n // 2)
+            above = (c > c.rolling(n, min_periods=mp).mean()).astype(float)
+            breadth = above.mean(axis=1)
+            return pd.DataFrame({sym: breadth for sym in c.columns}, index=c.index)
+        if name == "trend":
+            n = w or 20
+            return _trend_slope(c, n)
+        if name == "relative_strength":
+            n = w or 20
+            ret_n = c.pct_change(n)
+            universe_avg = ret_n.mean(axis=1)
+            return ret_n.sub(universe_avg, axis=0)
+        if name == "mean_reversion":
+            n = w or 10
+            ret_n = c.pct_change(n)
+            mu = ret_n.mean(axis=1)
+            sigma = ret_n.std(axis=1).clip(lower=1e-9)
+            # Negative z-score: high signal = stock underperformed (mean-reverting buy)
+            return -(ret_n.sub(mu, axis=0).div(sigma, axis=0))
         raise ValueError(f"Unknown factor: {name}")
 
     # ── Operators ─────────────────────────────────────────────────────────────
@@ -152,11 +206,26 @@ class AlphaEvaluator:
             y = self._eval(node.args[1]).replace(0, np.nan)
             return x / y
 
+        if name == "ts_max":
+            x = self._eval(node.args[0])
+            n = w or 20
+            return x.rolling(n, min_periods=max(5, n // 2)).max()
+
+        if name == "ts_min":
+            x = self._eval(node.args[0])
+            n = w or 20
+            return x.rolling(n, min_periods=max(5, n // 2)).min()
+
         if name == "ts_corr":
             x = self._eval(node.args[0])
             y = self._eval(node.args[1])
             n = w or 20
             return _rolling_corr(x, y, n)
+
+        if name == "decay_linear":
+            x = self._eval(node.args[0])
+            n = w or 10
+            return _decay_linear(x, n)
 
         raise ValueError(f"Unknown operator: {name}")
 
@@ -186,6 +255,34 @@ def _rsi(close: pd.DataFrame, period: int) -> pd.DataFrame:
     gain = delta.clip(lower=0).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     return 100.0 - (100.0 / (1.0 + gain / (loss + 1e-9)))
+
+
+def _trend_slope(close: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Normalised linear regression slope over `window` days, per symbol."""
+    mp = max(5, window // 2)
+    t = np.arange(window, dtype=float)
+    t -= t.mean()
+
+    def _slope_series(s: pd.Series) -> pd.Series:
+        def _slope(vals: np.ndarray) -> float:
+            if np.any(np.isnan(vals)):
+                return np.nan
+            denom = float((t ** 2).sum())
+            return float(np.dot(t, vals - vals.mean()) / denom) if denom > 0 else 0.0
+        return s.rolling(window, min_periods=mp).apply(_slope, raw=True)
+
+    return close.apply(_slope_series)
+
+
+def _decay_linear(x: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Linearly decay-weighted sum: oldest weight=1, newest weight=window."""
+    weights = np.arange(1, window + 1, dtype=float)
+    weights /= weights.sum()
+    mp = max(3, window // 2)
+    return x.rolling(window, min_periods=mp).apply(
+        lambda vals: float(np.dot(weights[-len(vals):], vals)) if len(vals) >= mp else np.nan,
+        raw=True,
+    )
 
 
 def _rolling_corr(x: pd.DataFrame, y: pd.DataFrame, window: int) -> pd.DataFrame:

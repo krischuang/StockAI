@@ -192,11 +192,25 @@ def _compute_metrics(returns: pd.Series, turnover_list: list[float]) -> dict:
     n_rebalances = len(turnover_list)
     annual_turnover = avg_turnover * (52 if n_rebalances > 0 else 0)
 
+    # Calmar ratio: annualised return / absolute max drawdown
+    calmar = float(cagr / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
+
+    # Profit factor: sum of gains / sum of losses (>1 = profitable)
+    gains = float(returns[returns > 0].sum())
+    losses = float(abs(returns[returns < 0].sum()))
+    profit_factor = gains / losses if losses > 1e-9 else (10.0 if gains > 0 else 0.0)
+
+    # Recovery factor: total return / absolute max drawdown
+    recovery_factor = float(total_return / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
+
     return {
         "cagr": round(cagr * 100, 2),
         "total_return": round(total_return * 100, 2),
         "sharpe_ratio": round(sharpe, 3),
         "sortino_ratio": round(sortino, 3),
+        "calmar_ratio": round(calmar, 3),
+        "profit_factor": round(profit_factor, 3),
+        "recovery_factor": round(recovery_factor, 3),
         "max_drawdown_pct": max_dd_pct,
         "win_rate": round(win_rate, 4),
         "annual_volatility": round(annual_vol * 100, 2),
