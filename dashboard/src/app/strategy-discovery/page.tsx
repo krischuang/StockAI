@@ -312,6 +312,22 @@ function CandidateDetail({ c }: { c: Candidate }) {
         )}
       </div>
 
+      {/* Paper Trading CTA */}
+      {(c.status === 'PAPER_TRADING_CANDIDATE' || c.status === 'PAPER_TRADING') && (
+        <div className="flex items-center gap-3 p-3 bg-purple-900/20 border border-purple-800/40 rounded-lg">
+          <div className="flex-1">
+            <div className="text-xs text-purple-300 font-medium">Ready for Paper Trading</div>
+            <div className="text-xs text-gray-500 mt-0.5">Simulate this strategy forward without any broker connection</div>
+          </div>
+          <a
+            href={`/paper-trading?candidate=${c.id}`}
+            className="px-3 py-1.5 bg-purple-700 hover:bg-purple-600 text-white rounded text-xs font-medium whitespace-nowrap"
+          >
+            ▷ Start Paper Trading
+          </a>
+        </div>
+      )}
+
       {/* Score breakdown */}
       {c.score_breakdown && (
         <div>
