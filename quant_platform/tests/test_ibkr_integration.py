@@ -12,7 +12,7 @@ Test structure
     TestKillSwitch              — kill switch persistence and enforcement
     TestSafetyModeEnforcement   — configurable PAPER/SHADOW safety enforcement
 
-  Integration tests (require live gateway at https://localhost:5000):
+  Integration tests (require live gateway at https://localhost:5001):
     TestIBKRIntegration         — marked @pytest.mark.integration
     Run with:  pytest -m integration
 
@@ -60,7 +60,7 @@ from ..execution.modes import TradingMode
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _paper_secrets(**kwargs) -> IBKRSecrets:
-    defaults = {"gateway_url": "https://localhost:5000", "account_id": "DU9999999"}
+    defaults = {"gateway_url": "https://localhost:5001", "account_id": "DU9999999"}
     defaults.update(kwargs)
     return IBKRSecrets(**defaults)
 
@@ -116,28 +116,28 @@ class TestIBKRSecrets(unittest.TestCase):
         s.validate()   # should not raise
 
     def test_validate_rejects_live_account(self):
-        s = IBKRSecrets(gateway_url="https://localhost:5000", account_id="U1234567")
+        s = IBKRSecrets(gateway_url="https://localhost:5001", account_id="U1234567")
         with self.assertRaises(ValueError, msg="Expected rejection of live account"):
             s.validate()
 
     def test_validate_rejects_empty_account(self):
-        s = IBKRSecrets(gateway_url="https://localhost:5000", account_id="")
+        s = IBKRSecrets(gateway_url="https://localhost:5001", account_id="")
         with self.assertRaises(ValueError):
             s.validate()
 
     def test_load_from_env_vars(self):
         env = {
-            "IBKR_GATEWAY_URL": "https://localhost:5000",
+            "IBKR_GATEWAY_URL": "https://localhost:5001",
             "IBKR_ACCOUNT_ID":  "DU1111111",
         }
         with patch.dict(os.environ, env, clear=False):
             secrets = load_secrets()
         self.assertEqual(secrets.account_id, "DU1111111")
-        self.assertEqual(secrets.gateway_url, "https://localhost:5000")
+        self.assertEqual(secrets.gateway_url, "https://localhost:5001")
 
     def test_load_from_file(self):
         data = {
-            "gateway_url": "https://localhost:5000",
+            "gateway_url": "https://localhost:5001",
             "account_id":  "DU2222222",
             "ssl_verify":  False,
             "tickle_interval_seconds": 45,
@@ -157,9 +157,9 @@ class TestIBKRSecrets(unittest.TestCase):
             Path(path).unlink(missing_ok=True)
 
     def test_load_env_takes_priority_over_file(self):
-        file_data = {"gateway_url": "https://localhost:5000", "account_id": "DU_FROM_FILE"}
+        file_data = {"gateway_url": "https://localhost:5001", "account_id": "DU_FROM_FILE"}
         env = {
-            "IBKR_GATEWAY_URL": "https://localhost:5000",
+            "IBKR_GATEWAY_URL": "https://localhost:5001",
             "IBKR_ACCOUNT_ID":  "DU_FROM_ENV",
         }
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -1604,7 +1604,7 @@ class TestIBKRIntegration:
     1. Download IBKR Client Portal Gateway from:
        https://www.interactivebrokers.com/en/trading/ib-api.php
     2. Start it:  ./bin/run.sh root/conf.yaml
-    3. Log in at: https://localhost:5000
+    3. Log in at: https://localhost:5001
     4. Set env:   IBKR_ACCOUNT_ID=DU<your-paper-id>
 
     Run:  pytest -m integration -v
@@ -1624,7 +1624,7 @@ class TestIBKRIntegration:
     def test_gateway_is_authenticated(self):
         assert self.broker.is_connected(), (
             "Gateway is not authenticated. "
-            "Log in at https://localhost:5000 and retry."
+            "Log in at https://localhost:5001 and retry."
         )
 
     def test_get_account_returns_nonzero_equity(self):
