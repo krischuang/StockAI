@@ -4,7 +4,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import cache
@@ -28,6 +28,10 @@ def init(path: str | Path) -> None:
         _upgrade_schema_ibkr_v2(conn)
         _upgrade_schema_sd(conn)
         _upgrade_schema_sd_v2(conn)
+        _upgrade_schema_pt(conn)
+        _upgrade_schema_autonomous_os(conn)
+        _upgrade_schema_autonomous_os_v2(conn)
+        _upgrade_schema_hygiene_v1(conn)
 
 
 @contextmanager
@@ -3003,14 +3007,71 @@ def set_strategy_candidate_status(candidate_id: str, status: str) -> None:
         )
 
 
+def mark_sd_run_candidates_dry_run(run_id: str, job_id: str) -> int:
+    """
+    Mark all strategy_candidates from a given sd run as dry_run=1.
+    Called after strategy discovery completes in dry_run mode.
+    Returns the number of candidates marked.
+    """
+    with _connect() as conn:
+        cursor = conn.execute(
+            """UPDATE strategy_candidates
+               SET dry_run=1, source_autonomous_job_id=?, source_run_type=?
+               WHERE run_id=?""",
+            (job_id, "autonomous_dry_run", run_id),
+        )
+    return cursor.rowcount
+
+
+def cleanup_dry_run_candidates(older_than_days: int = 30) -> int:
+    """
+    Delete old dry_run=1 strategy candidates that:
+      - are marked dry_run=1
+      - were created more than older_than_days ago
+      - have no paper trading sessions referencing them
+      - are not referenced by non-dry-run recommendations
+
+    Never deletes dry_run=0 candidates.
+    Returns number of candidates deleted.
+    """
+    cutoff = (datetime.utcnow() - timedelta(days=older_than_days)).isoformat()
+    with _connect() as conn:
+        # Find eligible candidates
+        rows = conn.execute(
+            """SELECT sc.id FROM strategy_candidates sc
+               WHERE sc.dry_run = 1
+                 AND sc.created_at < ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM paper_trading_sessions pts
+                     WHERE pts.strategy_candidate_id = sc.id
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM autonomous_recommendations ar
+                     WHERE ar.candidate_id = sc.id
+                       AND ar.dry_run = 0
+                 )""",
+            (cutoff,),
+        ).fetchall()
+        candidate_ids = [r[0] for r in rows]
+        if not candidate_ids:
+            return 0
+        placeholders = ",".join("?" * len(candidate_ids))
+        conn.execute(
+            f"DELETE FROM strategy_candidates WHERE id IN ({placeholders})",
+            candidate_ids,
+        )
+    return len(candidate_ids)
+
+
 def get_strategy_candidates(
-    run_id:      str | None = None,
-    status:      str | None = None,
-    universe:    str | None = None,
-    template:    str | None = None,
-    passed_only: bool       = False,
-    limit:       int        = 200,
-    offset:      int        = 0,
+    run_id:          str | None = None,
+    status:          str | None = None,
+    universe:        str | None = None,
+    template:        str | None = None,
+    passed_only:     bool       = False,
+    exclude_dry_run: bool       = True,
+    limit:           int        = 200,
+    offset:          int        = 0,
 ) -> list[dict]:
     conditions, params = [], []
     if run_id:
@@ -3023,6 +3084,8 @@ def get_strategy_candidates(
         conditions.append("template=?");  params.append(template)
     if passed_only:
         conditions.append("filter_passed=1")
+    if exclude_dry_run:
+        conditions.append("(dry_run=0 OR dry_run IS NULL)")
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     with _connect() as conn:
         rows = conn.execute(
@@ -3041,11 +3104,13 @@ def get_strategy_candidate(candidate_id: str) -> dict | None:
     return _row_to_dict(row) if row else None
 
 
-def get_top_strategy_candidates(n: int = 10, run_id: str | None = None) -> list[dict]:
+def get_top_strategy_candidates(n: int = 10, run_id: str | None = None, exclude_dry_run: bool = True) -> list[dict]:
     conditions = ["filter_passed=1"]
     params: list = []
     if run_id:
         conditions.append("run_id=?");  params.append(run_id)
+    if exclude_dry_run:
+        conditions.append("(dry_run=0 OR dry_run IS NULL)")
     where = "WHERE " + " AND ".join(conditions)
     with _connect() as conn:
         rows = conn.execute(
@@ -3084,3 +3149,915 @@ def get_sd_stats(run_id: str | None = None) -> dict:
     if run_row:
         stats["run"] = _row_to_dict(run_row)
     return stats
+
+
+# ── Paper Trading Phase 4 ─────────────────────────────────────────────────────
+
+def _upgrade_schema_pt(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS paper_trading_accounts (
+            id              TEXT PRIMARY KEY,
+            name            TEXT NOT NULL,
+            starting_cash   REAL NOT NULL DEFAULT 100000,
+            current_cash    REAL NOT NULL DEFAULT 100000,
+            current_equity  REAL NOT NULL DEFAULT 100000,
+            currency        TEXT NOT NULL DEFAULT 'USD',
+            status          TEXT NOT NULL DEFAULT 'ACTIVE',
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_sessions (
+            id                    TEXT PRIMARY KEY,
+            strategy_candidate_id TEXT NOT NULL,
+            account_id            TEXT,
+            status                TEXT NOT NULL DEFAULT 'CREATED',
+            started_at            TEXT NOT NULL,
+            ended_at              TEXT,
+            initial_cash          REAL NOT NULL DEFAULT 100000,
+            current_cash          REAL NOT NULL DEFAULT 100000,
+            current_equity        REAL NOT NULL DEFAULT 100000,
+            realized_pnl          REAL NOT NULL DEFAULT 0,
+            unrealized_pnl        REAL NOT NULL DEFAULT 0,
+            total_return          REAL NOT NULL DEFAULT 0,
+            max_drawdown          REAL NOT NULL DEFAULT 0,
+            sharpe                REAL NOT NULL DEFAULT 0,
+            win_rate              REAL NOT NULL DEFAULT 0,
+            profit_factor         REAL NOT NULL DEFAULT 0,
+            total_trades          INTEGER NOT NULL DEFAULT 0,
+            avg_trade_return      REAL NOT NULL DEFAULT 0,
+            avg_holding_days      REAL NOT NULL DEFAULT 0,
+            degradation           TEXT NOT NULL DEFAULT 'OK',
+            notes                 TEXT,
+            config                TEXT,
+            last_step_at          TEXT,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_signals (
+            id                     TEXT PRIMARY KEY,
+            session_id             TEXT NOT NULL,
+            strategy_candidate_id  TEXT NOT NULL,
+            symbol                 TEXT NOT NULL,
+            signal_date            TEXT NOT NULL,
+            signal_type            TEXT NOT NULL,
+            signal_strength        REAL NOT NULL DEFAULT 1.0,
+            reason                 TEXT,
+            raw_indicators_json    TEXT,
+            created_at             TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_orders (
+            id                  TEXT PRIMARY KEY,
+            session_id          TEXT NOT NULL,
+            signal_id           TEXT,
+            symbol              TEXT NOT NULL,
+            side                TEXT NOT NULL,
+            order_type          TEXT NOT NULL DEFAULT 'MARKET',
+            quantity            REAL NOT NULL DEFAULT 0,
+            requested_price     REAL NOT NULL DEFAULT 0,
+            filled_price        REAL,
+            status              TEXT NOT NULL DEFAULT 'CREATED',
+            reject_reason       TEXT,
+            simulated_fee       REAL NOT NULL DEFAULT 0,
+            simulated_slippage  REAL NOT NULL DEFAULT 0,
+            created_at          TEXT NOT NULL,
+            filled_at           TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_positions (
+            id                  TEXT PRIMARY KEY,
+            session_id          TEXT NOT NULL,
+            symbol              TEXT NOT NULL,
+            quantity            REAL NOT NULL DEFAULT 0,
+            avg_entry_price     REAL NOT NULL DEFAULT 0,
+            current_price       REAL NOT NULL DEFAULT 0,
+            market_value        REAL NOT NULL DEFAULT 0,
+            unrealized_pnl      REAL NOT NULL DEFAULT 0,
+            realized_pnl        REAL NOT NULL DEFAULT 0,
+            stop_price          REAL,
+            take_profit_price   REAL,
+            max_hold_days       INTEGER,
+            opened_at           TEXT NOT NULL,
+            updated_at          TEXT,
+            closed_at           TEXT,
+            status              TEXT NOT NULL DEFAULT 'OPEN'
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_trades (
+            id            TEXT PRIMARY KEY,
+            session_id    TEXT NOT NULL,
+            symbol        TEXT NOT NULL,
+            side          TEXT NOT NULL DEFAULT 'SELL',
+            quantity      REAL NOT NULL DEFAULT 0,
+            entry_price   REAL NOT NULL DEFAULT 0,
+            exit_price    REAL NOT NULL DEFAULT 0,
+            entry_time    TEXT,
+            exit_time     TEXT,
+            gross_pnl     REAL NOT NULL DEFAULT 0,
+            net_pnl       REAL NOT NULL DEFAULT 0,
+            fee           REAL NOT NULL DEFAULT 0,
+            slippage      REAL NOT NULL DEFAULT 0,
+            return_pct    REAL NOT NULL DEFAULT 0,
+            holding_days  INTEGER NOT NULL DEFAULT 0,
+            exit_reason   TEXT,
+            created_at    TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS paper_trading_equity_curve (
+            id              TEXT PRIMARY KEY,
+            session_id      TEXT NOT NULL,
+            date            TEXT NOT NULL,
+            cash            REAL NOT NULL DEFAULT 0,
+            equity          REAL NOT NULL DEFAULT 0,
+            realized_pnl    REAL NOT NULL DEFAULT 0,
+            unrealized_pnl  REAL NOT NULL DEFAULT 0,
+            drawdown        REAL NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pt_sessions_status    ON paper_trading_sessions(status);
+        CREATE INDEX IF NOT EXISTS idx_pt_sessions_candidate ON paper_trading_sessions(strategy_candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_pt_signals_session    ON paper_trading_signals(session_id, signal_date);
+        CREATE INDEX IF NOT EXISTS idx_pt_orders_session     ON paper_trading_orders(session_id);
+        CREATE INDEX IF NOT EXISTS idx_pt_positions_session  ON paper_trading_positions(session_id, status);
+        CREATE INDEX IF NOT EXISTS idx_pt_trades_session     ON paper_trading_trades(session_id);
+        CREATE INDEX IF NOT EXISTS idx_pt_equity_session     ON paper_trading_equity_curve(session_id, date);
+    """)
+
+
+# ── Accounts ──────────────────────────────────────────────────────────────────
+
+def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: str = "USD") -> dict:
+    acct_id = str(__import__("uuid").uuid4())
+    now     = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO paper_trading_accounts(id,name,starting_cash,current_cash,current_equity,currency,status,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (acct_id, name, starting_cash, starting_cash, starting_cash, currency, "ACTIVE", now),
+        )
+    return {"id": acct_id, "name": name, "starting_cash": starting_cash, "currency": currency}
+
+
+# ── Sessions ──────────────────────────────────────────────────────────────────
+
+def create_paper_session(
+    strategy_candidate_id: str,
+    initial_cash:          float = 100_000.0,
+    notes:                 str   = "",
+    config:                str   = "{}",
+    account_id:            str | None = None,
+) -> dict:
+    sess_id = str(__import__("uuid").uuid4())
+    now     = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO paper_trading_sessions
+               (id, strategy_candidate_id, account_id, status, started_at,
+                initial_cash, current_cash, current_equity, notes, config, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (sess_id, strategy_candidate_id, account_id, "CREATED", now,
+             initial_cash, initial_cash, initial_cash, notes, config, now),
+        )
+    return get_paper_session(sess_id)  # type: ignore[return-value]
+
+
+def get_paper_sessions(status: str | None = None, limit: int = 50) -> list[dict]:
+    conditions, params = [], []
+    if status:
+        conditions.append("status=?"); params.append(status)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM paper_trading_sessions {where} ORDER BY started_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_paper_session(session_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM paper_trading_sessions WHERE id=?", (session_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def update_paper_session(session_id: str, fields: dict) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        vals       = list(fields.values()) + [session_id]
+        conn.execute(f"UPDATE paper_trading_sessions SET {set_clause} WHERE id=?", vals)
+
+
+# ── Signals ───────────────────────────────────────────────────────────────────
+
+def save_paper_signal(data: dict) -> None:
+    cols  = list(data.keys())
+    vals  = list(data.values())
+    ph    = ", ".join("?" * len(cols))
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR IGNORE INTO paper_trading_signals ({', '.join(cols)}) VALUES ({ph})",
+            vals,
+        )
+
+
+def get_paper_signals(session_id: str, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_signals WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_paper_signals_by_date(session_id: str, date: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_signals WHERE session_id=? AND signal_date=?",
+            (session_id, date),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Orders ────────────────────────────────────────────────────────────────────
+
+def save_paper_order(data: dict) -> None:
+    cols = list(data.keys())
+    ph   = ", ".join("?" * len(cols))
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR IGNORE INTO paper_trading_orders ({', '.join(cols)}) VALUES ({ph})",
+            list(data.values()),
+        )
+
+
+def get_paper_orders(session_id: str, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_orders WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Positions ─────────────────────────────────────────────────────────────────
+
+def save_paper_position(data: dict) -> None:
+    cols = list(data.keys())
+    ph   = ", ".join("?" * len(cols))
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR IGNORE INTO paper_trading_positions ({', '.join(cols)}) VALUES ({ph})",
+            list(data.values()),
+        )
+
+
+def get_paper_positions(session_id: str, status: str | None = None) -> list[dict]:
+    conditions, params = ["session_id=?"], [session_id]
+    if status:
+        conditions.append("status=?"); params.append(status)
+    where = "WHERE " + " AND ".join(conditions)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM paper_trading_positions {where} ORDER BY opened_at DESC",
+            params,
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def update_paper_position(position_id: str, fields: dict) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        vals       = list(fields.values()) + [position_id]
+        conn.execute(f"UPDATE paper_trading_positions SET {set_clause} WHERE id=?", vals)
+
+
+# ── Trades ────────────────────────────────────────────────────────────────────
+
+def save_paper_trade(data: dict) -> None:
+    cols = list(data.keys())
+    ph   = ", ".join("?" * len(cols))
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR IGNORE INTO paper_trading_trades ({', '.join(cols)}) VALUES ({ph})",
+            list(data.values()),
+        )
+
+
+def get_paper_trades(session_id: str, limit: int = 200) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_trades WHERE session_id=? ORDER BY exit_time DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Equity curve ──────────────────────────────────────────────────────────────
+
+def save_paper_equity_point(data: dict) -> None:
+    cols = list(data.keys())
+    ph   = ", ".join("?" * len(cols))
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT OR IGNORE INTO paper_trading_equity_curve ({', '.join(cols)}) VALUES ({ph})",
+            list(data.values()),
+        )
+
+
+def get_paper_equity_curve(session_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_equity_curve WHERE session_id=? ORDER BY date ASC",
+            (session_id,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_paper_equity_by_date(session_id: str, date: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM paper_trading_equity_curve WHERE session_id=? AND date=? LIMIT 1",
+            (session_id, date),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def update_paper_equity_drawdown(point_id: str, drawdown: float) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE paper_trading_equity_curve SET drawdown=? WHERE id=?",
+            (drawdown, point_id),
+        )
+
+
+# ── Stats ─────────────────────────────────────────────────────────────────────
+
+def get_paper_stats() -> dict:
+    with _connect() as conn:
+        agg = conn.execute("""
+            SELECT
+                COUNT(*)                                           AS total_sessions,
+                SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END)  AS active_sessions,
+                SUM(current_equity)                                AS total_paper_equity,
+                SUM(realized_pnl)                                  AS total_realized_pnl,
+                SUM(unrealized_pnl)                                AS total_unrealized_pnl,
+                AVG(total_return)                                  AS avg_total_return
+            FROM paper_trading_sessions
+        """).fetchone()
+
+        best = conn.execute(
+            "SELECT * FROM paper_trading_sessions ORDER BY total_return DESC LIMIT 1"
+        ).fetchone()
+
+        worst = conn.execute(
+            "SELECT * FROM paper_trading_sessions ORDER BY total_return ASC LIMIT 1"
+        ).fetchone()
+
+        recent = conn.execute(
+            "SELECT * FROM paper_trading_sessions ORDER BY started_at DESC LIMIT 5"
+        ).fetchall()
+
+    return {
+        **(dict(agg) if agg else {}),
+        "best_session":    _row_to_dict(best)   if best  else None,
+        "worst_session":   _row_to_dict(worst)  if worst else None,
+        "recent_sessions": [_row_to_dict(r) for r in recent],
+    }
+
+
+# ── Autonomous OS schema ──────────────────────────────────────────────────────
+
+def _upgrade_schema_autonomous_os(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS autonomous_jobs (
+            id              TEXT PRIMARY KEY,
+            status          TEXT NOT NULL DEFAULT 'pending',
+            current_step    TEXT,
+            completed_steps INTEGER NOT NULL DEFAULT 0,
+            total_steps     INTEGER NOT NULL DEFAULT 8,
+            started_at      TEXT NOT NULL,
+            completed_at    TEXT,
+            error           TEXT,
+            config          TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS autonomous_job_steps (
+            id           TEXT PRIMARY KEY,
+            job_id       TEXT NOT NULL,
+            step_name    TEXT NOT NULL,
+            step_index   INTEGER NOT NULL DEFAULT 0,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            started_at   TEXT,
+            completed_at TEXT,
+            result       TEXT,
+            error        TEXT,
+            FOREIGN KEY (job_id) REFERENCES autonomous_jobs(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS autonomous_daily_reports (
+            id                       TEXT PRIMARY KEY,
+            job_id                   TEXT,
+            report_date              TEXT NOT NULL,
+            generated_at             TEXT NOT NULL,
+            candidates_tested        INTEGER NOT NULL DEFAULT 0,
+            candidates_promoted      INTEGER NOT NULL DEFAULT 0,
+            paper_sessions_updated   INTEGER NOT NULL DEFAULT 0,
+            degraded_strategies      INTEGER NOT NULL DEFAULT 0,
+            scanner_symbols_found    INTEGER NOT NULL DEFAULT 0,
+            recommendations_created  INTEGER NOT NULL DEFAULT 0,
+            summary                  TEXT,
+            error_log                TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS autonomous_recommendations (
+            id                  TEXT PRIMARY KEY,
+            job_id              TEXT,
+            created_at          TEXT NOT NULL,
+            recommendation_type TEXT NOT NULL,
+            candidate_id        TEXT,
+            session_id          TEXT,
+            title               TEXT NOT NULL,
+            reason              TEXT NOT NULL,
+            data                TEXT,
+            status              TEXT NOT NULL DEFAULT 'pending',
+            reviewed_at         TEXT,
+            reviewed_by         TEXT,
+            suspicion_score     REAL,
+            auto_executed       INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_aos_jobs_status     ON autonomous_jobs(status, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_aos_steps_job       ON autonomous_job_steps(job_id, step_index);
+        CREATE INDEX IF NOT EXISTS idx_aos_reports_date    ON autonomous_daily_reports(report_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_aos_recs_status     ON autonomous_recommendations(status, created_at DESC);
+    """)
+
+
+# ── Autonomous OS CRUD ────────────────────────────────────────────────────────
+
+def create_autonomous_job(config: str = "{}") -> str:
+    job_id = str(uuid.uuid4())
+    now    = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO autonomous_jobs(id, status, started_at, config) VALUES(?,?,?,?)",
+            (job_id, "pending", now, config),
+        )
+    return job_id
+
+
+def update_autonomous_job(job_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(f"UPDATE autonomous_jobs SET {set_clause} WHERE id=?",
+                     list(fields.values()) + [job_id])
+
+
+def get_autonomous_job(job_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM autonomous_jobs WHERE id=?", (job_id,)).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_autonomous_jobs(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM autonomous_jobs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def create_autonomous_job_step(job_id: str, step_name: str, step_index: int) -> str:
+    step_id = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO autonomous_job_steps(id, job_id, step_name, step_index, status)"
+            " VALUES(?,?,?,?,?)",
+            (step_id, job_id, step_name, step_index, "pending"),
+        )
+    return step_id
+
+
+def update_autonomous_job_step(step_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(f"UPDATE autonomous_job_steps SET {set_clause} WHERE id=?",
+                     list(fields.values()) + [step_id])
+
+
+def get_autonomous_job_steps(job_id: str) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM autonomous_job_steps WHERE job_id=? ORDER BY step_index",
+            (job_id,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def save_autonomous_report(data: dict) -> str:
+    report_id = str(uuid.uuid4())
+    now       = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO autonomous_daily_reports
+               (id, job_id, report_date, generated_at, candidates_tested,
+                candidates_promoted, paper_sessions_updated, degraded_strategies,
+                scanner_symbols_found, recommendations_created, summary, error_log,
+                dry_run, started_at, finished_at, runtime_seconds)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                report_id,
+                data.get("job_id"),
+                data.get("report_date", now[:10]),
+                now,
+                data.get("candidates_tested", 0),
+                data.get("candidates_promoted", 0),
+                data.get("paper_sessions_updated", 0),
+                data.get("degraded_strategies", 0),
+                data.get("scanner_symbols_found", 0),
+                data.get("recommendations_created", 0),
+                json.dumps(data.get("summary", {})),
+                json.dumps(data.get("error_log", [])),
+                int(data.get("dry_run", False)),
+                data.get("started_at"),
+                data.get("finished_at"),
+                data.get("runtime_seconds"),
+            ),
+        )
+    return report_id
+
+
+def get_autonomous_reports(limit: int = 10) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM autonomous_daily_reports ORDER BY generated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_latest_autonomous_report() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM autonomous_daily_reports ORDER BY generated_at DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_autonomous_report(report_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM autonomous_daily_reports WHERE id = ?", (report_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def save_autonomous_recommendation(data: dict) -> str:
+    rec_id = str(uuid.uuid4())
+    now    = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO autonomous_recommendations
+               (id, job_id, created_at, recommendation_type, candidate_id, session_id,
+                title, reason, data, status, suspicion_score, auto_executed, dry_run)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                rec_id,
+                data.get("job_id"),
+                now,
+                data["recommendation_type"],
+                data.get("candidate_id"),
+                data.get("session_id"),
+                data["title"],
+                data["reason"],
+                json.dumps(data.get("data", {})),
+                data.get("status", "pending"),
+                data.get("suspicion_score"),
+                int(data.get("auto_executed", False)),
+                int(data.get("dry_run", False)),
+            ),
+        )
+    return rec_id
+
+
+def get_autonomous_recommendations(status: str | None = None, limit: int = 50) -> list[dict]:
+    conditions, params = [], []
+    if status:
+        conditions.append("status=?"); params.append(status)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM autonomous_recommendations {where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def update_autonomous_recommendation(rec_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(f"UPDATE autonomous_recommendations SET {set_clause} WHERE id=?",
+                     list(fields.values()) + [rec_id])
+
+
+def get_autonomous_recommendation(rec_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM autonomous_recommendations WHERE id=?", (rec_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+# ── Autonomous OS v2 schema ───────────────────────────────────────────────────
+
+def _upgrade_schema_autonomous_os_v2(conn: sqlite3.Connection) -> None:
+    # ── Extend autonomous_jobs ────────────────────────────────────────────────
+    for col, defn in (
+        ("dry_run",        "INTEGER NOT NULL DEFAULT 0"),
+        ("heartbeat_at",   "TEXT"),
+        ("timeout_at",     "TEXT"),
+        ("skipped_reason", "TEXT"),
+    ):
+        _add_column_if_missing(conn, "autonomous_jobs", col, defn)
+
+    # ── Extend autonomous_daily_reports ───────────────────────────────────────
+    for col, defn in (
+        ("dry_run",          "INTEGER NOT NULL DEFAULT 0"),
+        ("started_at",       "TEXT"),
+        ("finished_at",      "TEXT"),
+        ("runtime_seconds",  "REAL"),
+        ("report_json",      "TEXT"),
+    ):
+        _add_column_if_missing(conn, "autonomous_daily_reports", col, defn)
+
+    # ── Extend autonomous_recommendations ─────────────────────────────────────
+    _add_column_if_missing(conn, "autonomous_recommendations", "dry_run", "INTEGER NOT NULL DEFAULT 0")
+
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS autonomous_schedule_config (
+            id                    TEXT PRIMARY KEY DEFAULT 'default',
+            enabled               INTEGER NOT NULL DEFAULT 0,
+            schedule_time         TEXT NOT NULL DEFAULT '06:00',
+            timezone              TEXT NOT NULL DEFAULT 'UTC',
+            max_runtime_minutes   INTEGER NOT NULL DEFAULT 120,
+            allow_weekends        INTEGER NOT NULL DEFAULT 0,
+            dry_run_default       INTEGER NOT NULL DEFAULT 0,
+            updated_at            TEXT,
+            updated_by            TEXT,
+            last_scheduled_run_at TEXT,
+            next_run_at           TEXT,
+            last_skipped_at       TEXT,
+            last_skip_reason      TEXT
+        );
+
+        INSERT OR IGNORE INTO autonomous_schedule_config(id) VALUES('default');
+
+        CREATE TABLE IF NOT EXISTS autonomous_candidate_events (
+            id            TEXT PRIMARY KEY,
+            candidate_id  TEXT NOT NULL,
+            event_type    TEXT NOT NULL,
+            from_status   TEXT,
+            to_status     TEXT,
+            reason        TEXT,
+            metadata_json TEXT,
+            job_id        TEXT,
+            dry_run       INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ace_candidate ON autonomous_candidate_events(candidate_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ace_job ON autonomous_candidate_events(job_id);
+
+        CREATE TABLE IF NOT EXISTS autonomous_threshold_history (
+            id                  TEXT PRIMARY KEY,
+            changed_at          TEXT NOT NULL,
+            changed_by          TEXT NOT NULL DEFAULT 'system',
+            reason              TEXT,
+            old_thresholds_json TEXT NOT NULL,
+            new_thresholds_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS autonomous_current_thresholds (
+            id          TEXT PRIMARY KEY DEFAULT 'default',
+            thresholds  TEXT NOT NULL DEFAULT '{}',
+            updated_at  TEXT NOT NULL,
+            updated_by  TEXT NOT NULL DEFAULT 'system'
+        );
+
+        INSERT OR IGNORE INTO autonomous_current_thresholds(id, thresholds, updated_at, updated_by)
+            VALUES('default', '{}', datetime('now'), 'system');
+    """)
+
+
+def _upgrade_schema_hygiene_v1(conn: sqlite3.Connection) -> None:
+    """
+    Phase 4.5 hygiene — add dry_run tracking to strategy_candidates.
+
+    Existing rows default to dry_run=0 (production).
+    Dry-run autonomous pipeline runs will mark their candidates with dry_run=1
+    so they can be excluded from production flows and cleaned up separately.
+    """
+    _add_column_if_missing(conn, "strategy_candidates", "dry_run",               "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "strategy_candidates", "source_autonomous_job_id", "TEXT")
+    _add_column_if_missing(conn, "strategy_candidates", "source_run_type",        "TEXT")
+
+
+# ── Schedule config ───────────────────────────────────────────────────────────
+
+def get_schedule_config() -> dict:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM autonomous_schedule_config WHERE id='default'").fetchone()
+    return _row_to_dict(row) if row else {}
+
+
+def update_schedule_config(**fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(
+            f"UPDATE autonomous_schedule_config SET {set_clause} WHERE id='default'",
+            list(fields.values()),
+        )
+
+
+# ── Candidate lifecycle events ────────────────────────────────────────────────
+
+def save_candidate_event(data: dict) -> str:
+    event_id = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO autonomous_candidate_events
+               (id, candidate_id, event_type, from_status, to_status, reason,
+                metadata_json, job_id, dry_run, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                event_id,
+                data["candidate_id"],
+                data["event_type"],
+                data.get("from_status"),
+                data.get("to_status"),
+                data.get("reason"),
+                json.dumps(data.get("metadata", {})),
+                data.get("job_id"),
+                int(data.get("dry_run", False)),
+                now,
+            ),
+        )
+    return event_id
+
+
+def get_candidate_events(candidate_id: str, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM autonomous_candidate_events WHERE candidate_id=? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (candidate_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Threshold history ─────────────────────────────────────────────────────────
+
+def get_current_thresholds() -> dict:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM autonomous_current_thresholds WHERE id='default'"
+        ).fetchone()
+    if not row:
+        return {}
+    d = _row_to_dict(row)
+    # _row_to_dict auto-parses JSON strings — handle both str and already-parsed dict
+    thresholds_val = d.get("thresholds") or {}
+    if isinstance(thresholds_val, dict):
+        return thresholds_val
+    try:
+        return json.loads(thresholds_val)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def save_current_thresholds(thresholds: dict, changed_by: str = "system") -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE autonomous_current_thresholds SET thresholds=?, updated_at=?, updated_by=? WHERE id='default'",
+            (json.dumps(thresholds), now, changed_by),
+        )
+
+
+def save_threshold_history(
+    old_thresholds: dict,
+    new_thresholds: dict,
+    changed_by: str = "system",
+    reason: str = "",
+) -> str:
+    history_id = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO autonomous_threshold_history
+               (id, changed_at, changed_by, reason, old_thresholds_json, new_thresholds_json)
+               VALUES(?,?,?,?,?,?)""",
+            (history_id, now, changed_by, reason,
+             json.dumps(old_thresholds), json.dumps(new_thresholds)),
+        )
+    return history_id
+
+
+def get_threshold_history(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM autonomous_threshold_history ORDER BY changed_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Idempotency helpers ───────────────────────────────────────────────────────
+
+def get_paper_sessions_for_candidate(candidate_id: str) -> list[dict]:
+    """Return ALL sessions (any status) for a candidate (for idempotency checks)."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM paper_trading_sessions WHERE strategy_candidate_id=? "
+            "ORDER BY started_at DESC",
+            (candidate_id,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def recommendation_exists(
+    job_id: str, candidate_id: str | None, recommendation_type: str
+) -> bool:
+    """True if a recommendation with same job+candidate+type already exists."""
+    with _connect() as conn:
+        conditions = ["job_id=?", "recommendation_type=?"]
+        params: list = [job_id, recommendation_type]
+        if candidate_id:
+            conditions.append("candidate_id=?")
+            params.append(candidate_id)
+        where = " AND ".join(conditions)
+        row = conn.execute(
+            f"SELECT id FROM autonomous_recommendations WHERE {where} LIMIT 1",
+            params,
+        ).fetchone()
+    return row is not None
+
+
+# ── Heartbeat + stale recovery ────────────────────────────────────────────────
+
+def touch_job_heartbeat(job_id: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE autonomous_jobs SET heartbeat_at=? WHERE id=?",
+            (datetime.utcnow().isoformat(), job_id),
+        )
+
+
+def recover_stale_jobs(max_minutes: int = 240) -> int:
+    """
+    Find jobs stuck in RUNNING with no heartbeat for >max_minutes.
+    Mark them STALE_FAILED. Returns the number recovered.
+    """
+    cutoff = datetime.utcnow()
+    from datetime import timedelta
+    threshold_dt = (cutoff - timedelta(minutes=max_minutes)).isoformat()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, started_at, heartbeat_at FROM autonomous_jobs WHERE status='running'"
+        ).fetchall()
+
+    recovered = 0
+    for row in rows:
+        check_at = row["heartbeat_at"] or row["started_at"] or ""
+        if check_at < threshold_dt:
+            database_update_stale(row["id"])
+            recovered += 1
+    return recovered
+
+
+def database_update_stale(job_id: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE autonomous_jobs SET status='stale_failed', "
+            "completed_at=?, error='Stale: no heartbeat within allowed window' WHERE id=?",
+            (datetime.utcnow().isoformat(), job_id),
+        )
