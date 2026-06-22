@@ -17,7 +17,7 @@ IBKR_ALLOW_TEST_ORDER=true python scripts/ibkr_paper_smoke_test.py
 Configuration (env vars)
 ────────────────────────
   IBKR_GATEWAY_URL              IBKR Client Portal Gateway URL
-                                    default: https://localhost:5000
+                                    default: https://localhost:5001
   IBKR_ACCOUNT_ID               Your paper account ID (must start with DU)
   IBKR_EXPECTED_ACCOUNT_ID      If set, smoke test aborts when account doesn't match
   IBKR_EXPECTED_ACCOUNT_PREFIX  Required account prefix (default: DU)

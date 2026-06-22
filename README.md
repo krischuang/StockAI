@@ -408,10 +408,10 @@ result = svc.submit("AAPL", "buy", 100, 150.0, strategy_id="strat-001")
    ```bash
    ./bin/run.sh root/conf.yaml
    ```
-2. Log in at `https://localhost:5000` (self-signed cert — accept the browser warning).
+2. Log in at `https://localhost:5001` (self-signed cert — accept the browser warning).
 3. Set environment variables:
    ```bash
-   export IBKR_GATEWAY_URL=https://localhost:5000
+   export IBKR_GATEWAY_URL=https://localhost:5001
    export IBKR_ACCOUNT_ID=DUQ844775   # must start with DU
    ```
 

@@ -8,7 +8,7 @@ Load order (first match wins):
 
 Secrets file format (.ibkr_secrets.json):
   {
-    "gateway_url":               "https://localhost:5000",
+    "gateway_url":               "https://localhost:5001",
     "account_id":                "DU1234567",
     "ssl_verify":                false,
     "tickle_interval_seconds":   55
@@ -32,7 +32,7 @@ _PROJECT_ROOT = Path(__file__).parents[5]   # quant_platform/../..
 
 @dataclass
 class IBKRSecrets:
-    gateway_url: str = "https://localhost:5000"
+    gateway_url: str = "https://localhost:5001"
     account_id: str = ""
     ssl_verify: bool = False
     tickle_interval_seconds: int = 55
@@ -85,7 +85,7 @@ def load_secrets(secrets_file: str | None = None) -> IBKRSecrets:
                 data: dict = json.loads(path.read_text())
                 logger.debug("IBKR credentials loaded from %s", path)
                 return IBKRSecrets(
-                    gateway_url=data.get("gateway_url", gateway_url or "https://localhost:5000"),
+                    gateway_url=data.get("gateway_url", gateway_url or "https://localhost:5001"),
                     account_id=data.get("account_id", account_id),
                     ssl_verify=bool(data.get("ssl_verify", False)),
                     tickle_interval_seconds=int(data.get("tickle_interval_seconds", 55)),
@@ -95,7 +95,7 @@ def load_secrets(secrets_file: str | None = None) -> IBKRSecrets:
 
     # ── 3. Partial env (URL only, account ID missing) ─────────────────────────
     return IBKRSecrets(
-        gateway_url=gateway_url or "https://localhost:5000",
+        gateway_url=gateway_url or "https://localhost:5001",
         account_id=account_id,
         ssl_verify=ssl_verify,
     )

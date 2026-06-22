@@ -16,7 +16,7 @@ Usage
 
 Configuration (env vars)
 ────────────────────────
-  IBKR_GATEWAY_URL          IBKR Client Portal Gateway URL (default: https://localhost:5000)
+  IBKR_GATEWAY_URL          IBKR Client Portal Gateway URL (default: https://localhost:5001)
   IBKR_ACCOUNT_ID           Paper account ID (must start with DU)
   IBKR_RUNNER_SYMBOLS       Comma-separated symbols, e.g. AAPL,SPY,QQQ (default: AAPL,SPY)
   IBKR_RUNNER_INTERVAL      Seconds between iterations (default: 60)

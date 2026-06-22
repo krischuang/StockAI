@@ -11,7 +11,7 @@ Usage
 
 Configuration (env vars)
 ────────────────────────
-  IBKR_GATEWAY_URL          IBKR Client Portal Gateway URL (default: https://localhost:5000)
+  IBKR_GATEWAY_URL          IBKR Client Portal Gateway URL (default: https://localhost:5001)
   IBKR_ACCOUNT_ID           Paper account ID (must start with DU)
   IBKR_CHECKLIST_DB_PATH    SQLite DB path (default: quant_platform.db)
 
