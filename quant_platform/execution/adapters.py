@@ -26,6 +26,7 @@ import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from ..core import database
 from .brokers.base import (
@@ -258,7 +259,7 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
 
     # Explicit credentials:
     adapter = IBKRPaperBrokerAdapter(
-        IBKRSecrets(gateway_url="https://localhost:5000", account_id="DU1234567")
+        IBKRSecrets(gateway_url="https://localhost:5001", account_id="DU1234567")
     )
     """
 
@@ -295,6 +296,26 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
     def get_pnl(self) -> dict:
         """Daily + unrealized + realized P&L from the gateway."""
         return self._ibkr._client.get_account_pnl(self._account_id)
+
+    def search_contracts(self, symbol: str, name: bool = False) -> list[dict]:
+        """Search IBKR contracts by symbol. Returns raw list with conid, companyName, sections."""
+        return self._ibkr._client.search_contracts(symbol, name=name)
+
+    def place_order_raw(self, orders: list[dict]) -> Any:
+        """
+        Raw paper order placement for the dev-mode test panel.
+
+        Bypasses ExecutionService and SafetyGuardrails — for testing only.
+        Automatically injects acctId into each order body before submission.
+        Returns the raw IBKR CP response, which may include confirmation prompts.
+        """
+        account_id = self._ibkr._account_id
+        filled = [{**o, "acctId": account_id} for o in orders]
+        return self._ibkr._client.place_order_raw(account_id, filled)
+
+    def confirm_order_reply(self, reply_id: str) -> Any:
+        """Send confirmed=true to an IBKR order confirmation prompt."""
+        return self._ibkr._client.confirm_order_reply(reply_id)
 
     def place_order(
         self,

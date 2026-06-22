@@ -86,6 +86,17 @@ class PlaceOrderRequest(BaseModel):
     stop_price:  float | None = None
 
 
+class PaperTestOrderRequest(BaseModel):
+    """Request body for the dev-mode raw paper order test endpoint."""
+    conid:       int   = Field(..., gt=0, description="IBKR contract ID (from /contract/search)")
+    side:        str   = Field(..., pattern="^(BUY|SELL)$")
+    orderType:   str   = Field("MKT", pattern="^(MKT|LMT)$")
+    quantity:    float = Field(1.0, gt=0)
+    price:       float | None = None   # required for LMT
+    tif:         str   = "DAY"
+    outsideRTH:  bool  = False
+
+
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @router.get("/health")
@@ -122,12 +133,14 @@ def health_check():
 def get_account():
     """Account summary: NAV, cash, buying power, number of positions."""
     try:
-        account = _get_adapter().get_account()
+        adapter = _get_adapter()
+        account = adapter.get_account()
     except IBKRAuthError as exc:
         raise HTTPException(401, str(exc))
     except IBKRClientError as exc:
         raise HTTPException(502, str(exc))
-    return {
+
+    result: dict = {
         "broker":        account.broker,
         "equity":        account.equity,
         "cash":          account.cash,
@@ -135,6 +148,29 @@ def get_account():
         "num_positions": account.num_positions,
         "currency":      account.currency,
     }
+
+    # When both equity and cash are zero, check whether IBKR returned data that
+    # failed to parse so the frontend can show a clear warning instead of $0.00.
+    if account.equity == 0 and account.cash == 0:
+        try:
+            account_id = adapter._ibkr._account_id
+            raw = adapter._ibkr._client.get_account_summary(account_id)
+            raw_keys = list(raw.keys()) if raw else []
+            if raw_keys:
+                result["summaryParseWarning"] = True
+                result["rawKeys"] = raw_keys
+                logger.warning(
+                    "IBKR account summary for %s returned zero values after parsing. "
+                    "Raw keys present: %s",
+                    account_id, raw_keys,
+                )
+            else:
+                result["summaryUnavailable"] = True
+        except Exception as exc:
+            logger.warning("IBKR account summary diagnostic fetch failed: %s", exc)
+            result["summaryUnavailable"] = True
+
+    return result
 
 
 @router.get("/account/pnl")
@@ -288,6 +324,109 @@ def get_price(symbol: str):
     if price is None:
         raise HTTPException(404, f"No price data available for {symbol}")
     return {"symbol": symbol.upper(), "price": price}
+
+
+# ── Contract search (dev) ─────────────────────────────────────────────────────
+
+@router.get("/contract/search")
+def search_contracts(symbol: str, name: bool = False):
+    """
+    GET /api/ibkr/contract/search?symbol=AAPL
+
+    Wraps IBKR secdef/search for the dev-mode contract picker.
+    Returns raw contract list: conid, companyName, symbol, description, sections.
+    """
+    symbol = symbol.strip().upper()
+    if not symbol:
+        raise HTTPException(400, "symbol is required")
+    try:
+        adapter = _get_adapter()
+        results = adapter.search_contracts(symbol, name=name)
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+    return {"symbol": symbol, "contracts": results}
+
+
+# ── Raw paper-test orders (dev) ───────────────────────────────────────────────
+
+@router.post("/orders/paper-test")
+def place_paper_test_order(req: PaperTestOrderRequest):
+    """
+    Dev-mode raw paper order placement.
+
+    Bypasses ExecutionService/SafetyGuardrails — for the development test panel
+    only.  Paper accounts (DU*) are the only accounts allowed.
+
+    The raw IBKR CP gateway response is returned unchanged so the frontend can
+    drive the multi-round confirmation flow.  Possible shapes:
+
+      Confirmation prompt:
+        [{"id": "abc123", "message": ["Warning: order outside RTH …"]}]
+      Final order result:
+        [{"orderId": 12345, "orderStatus": "PreSubmitted", "order_id": "12345"}]
+    """
+    adapter = _get_adapter()
+    account_id = adapter.account_id
+
+    if not account_id.upper().startswith("DU"):
+        raise HTTPException(
+            403,
+            f"Blocked: account '{account_id}' is not a paper account. "
+            "Only DU* accounts are permitted for paper test orders.",
+        )
+
+    if req.orderType.upper() == "LMT" and req.price is None:
+        raise HTTPException(422, "price is required for LMT orders")
+
+    order_body: dict = {
+        "conid":      req.conid,
+        "secType":    "STK",
+        "side":       req.side.upper(),
+        "orderType":  req.orderType.upper(),
+        "quantity":   req.quantity,
+        "tif":        req.tif,
+        "outsideRTH": req.outsideRTH,
+    }
+    if req.price is not None:
+        order_body["price"] = req.price
+
+    logger.info(
+        "IBKR paper-test account=%s conid=%s side=%s type=%s qty=%s outsideRTH=%s",
+        account_id, req.conid, req.side, req.orderType, req.quantity, req.outsideRTH,
+    )
+
+    try:
+        raw_response = adapter.place_order_raw([order_body])
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+
+    logger.info("IBKR paper-test response: %s", raw_response)
+    return {"account_id": account_id, "response": raw_response}
+
+
+@router.post("/orders/reply/{reply_id}")
+def confirm_reply(reply_id: str):
+    """
+    POST /api/ibkr/orders/reply/{replyId}
+
+    Sends confirmed=true to an IBKR order confirmation prompt.
+    IBKR may chain multiple confirmation rounds — callers should loop until
+    the response contains orderId instead of id+message.
+    """
+    try:
+        adapter = _get_adapter()
+        raw_response = adapter.confirm_order_reply(reply_id)
+    except IBKRAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except IBKRClientError as exc:
+        raise HTTPException(502, str(exc))
+
+    logger.info("IBKR reply/%s response: %s", reply_id, raw_response)
+    return {"reply_id": reply_id, "response": raw_response}
 
 
 # ── Execution audit ───────────────────────────────────────────────────────────
