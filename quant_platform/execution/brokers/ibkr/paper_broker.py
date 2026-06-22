@@ -84,10 +84,37 @@ class IBKRPaperBroker(BaseBroker):
 
     def get_account(self) -> Account:
         summary = self._client.get_account_summary(self._account_id)
-        equity       = float(summary.get("NetLiquidationValue", 0) or 0)
-        cash         = float(summary.get("TotalCashValue", 0) or 0)
-        buying_power = float(summary.get("BuyingPower", cash) or cash)
-        positions    = self._client.get_all_positions(self._account_id)
+        logger.info(
+            "IBKR get_account (account=%s) parsed summary keys: %s",
+            self._account_id,
+            [k for k, v in summary.items() if isinstance(v, (int, float))],
+        )
+
+        def _f(val: object) -> float:
+            try:
+                return float(val) if val is not None else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        # IBKR CP returns lowercase keys; keep mixed-case as legacy fallback
+        equity = _f(
+            summary.get("netliquidation")
+            or summary.get("netliquidationvalue")
+            or summary.get("NetLiquidationValue")
+        )
+        cash = _f(
+            summary.get("totalcashvalue")
+            or summary.get("settledcash")
+            or summary.get("TotalCashValue")
+        )
+        buying_power = _f(
+            summary.get("buyingpower")
+            or summary.get("availablefunds")
+            or summary.get("BuyingPower")
+            or cash
+        ) or cash
+
+        positions = self._client.get_all_positions(self._account_id)
         return Account(
             broker="ibkr_paper",
             equity=equity,

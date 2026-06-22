@@ -165,25 +165,76 @@ class IBKRClient:
             return data
         return []
 
+    def get_portfolio_accounts(self) -> list[dict]:
+        """
+        GET /portfolio/accounts
+
+        Returns the list of portfolio-accessible accounts as raw dicts.
+        Useful for verifying which account IDs are available for portfolio calls.
+        """
+        try:
+            data = self._get("/portfolio/accounts")
+            logger.info("IBKR portfolio/accounts response: %s", data)
+            return data if isinstance(data, list) else []
+        except Exception as exc:
+            logger.warning("IBKR portfolio/accounts unavailable: %s", exc)
+            return []
+
     def get_account_summary(self, account_id: str) -> dict:
         """
         GET /portfolio/{accountId}/summary
 
-        Returns account metrics as a flat dict.  Relevant keys:
-          NetLiquidationValue, AvailableFunds, TotalCashValue, BuyingPower
+        IBKR CP returns lowercase keys with objects like:
+          {"amount": 100000.0, "currency": "USD", "isNull": false, "value": "100000"}
+        Each field's numeric value is extracted from "amount" then "value" then raw.
+        Keys are preserved as-is (lowercase: netliquidation, totalcashvalue, etc.).
         """
-        raw: dict = self._get(f"/portfolio/{account_id}/summary")
-        # CP API wraps each field as {"amount": N, "currency": "USD", ...}
-        return {k: v.get("amount", v) if isinstance(v, dict) else v
-                for k, v in raw.items()}
+        raw = self._get(f"/portfolio/{account_id}/summary")
+        logger.info(
+            "IBKR portfolio/%s/summary raw keys: %s",
+            account_id,
+            list(raw.keys()) if isinstance(raw, dict) else type(raw).__name__,
+        )
+        if not isinstance(raw, dict):
+            logger.warning(
+                "IBKR portfolio/%s/summary unexpected response type %s: %r",
+                account_id, type(raw).__name__, raw,
+            )
+            return {}
+
+        result: dict = {}
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                # Standard IBKR CP format: {"amount": N, ...} or {"value": "N", ...}
+                amt = v.get("amount")
+                if amt is None:
+                    amt = v.get("value")
+                if amt is not None:
+                    try:
+                        result[k] = float(amt)
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                result[k] = v  # keep raw dict if extraction failed
+            elif isinstance(v, (int, float)):
+                result[k] = float(v)
+            elif isinstance(v, str):
+                try:
+                    result[k] = float(v)
+                except ValueError:
+                    result[k] = v
+            else:
+                result[k] = v
+        return result
 
     def get_account_pnl(self, account_id: str) -> dict:
         """GET /portfolio/{accountId}/summary — extracts P&L fields."""
         summary = self.get_account_summary(account_id)
+        # IBKR CP uses lowercase keys; keep legacy uppercase as fallback
         return {
-            "daily_pnl":       summary.get("DailyPnL", 0.0),
-            "unrealized_pnl":  summary.get("UnrealizedPnL", 0.0),
-            "realized_pnl":    summary.get("RealizedPnL", 0.0),
+            "daily_pnl":      float(summary.get("dailypnl")      or summary.get("DailyPnL")      or 0),
+            "unrealized_pnl": float(summary.get("unrealizedpnl") or summary.get("UnrealizedPnL") or 0),
+            "realized_pnl":   float(summary.get("realizedpnl")   or summary.get("RealizedPnL")   or 0),
         }
 
     # ── Positions ─────────────────────────────────────────────────────────────
@@ -191,6 +242,8 @@ class IBKRClient:
     def get_positions(self, account_id: str, page: int = 0) -> list[dict]:
         """GET /portfolio/{accountId}/positions/{page}"""
         data = self._get(f"/portfolio/{account_id}/positions/{page}")
+        if page == 0:
+            logger.info("IBKR portfolio/%s/positions/0 raw response: %s items", account_id, len(data) if isinstance(data, list) else data)
         return data if isinstance(data, list) else []
 
     def get_all_positions(self, account_id: str) -> list[dict]:
@@ -211,12 +264,19 @@ class IBKRClient:
         """
         GET /iserver/account/orders?force=true
 
-        Returns all orders (live + filled) from current session.
-        `force=true` bypasses a 30-second cache.
+        IBKR CP gateway behaviour: the first call after a new order triggers an
+        internal subscription and often returns stale/empty data.  A second call
+        with force=true returns the up-to-date list.  We always do two fetches
+        when force=True so newly placed orders are visible immediately.
         """
-        data = self._get("/iserver/account/orders", params={"force": str(force).lower()})
+        params = {"force": str(force).lower()}
+        if force:
+            self._get("/iserver/account/orders", params=params)  # prime the subscription
+        data = self._get("/iserver/account/orders", params=params)
         if isinstance(data, dict):
-            return data.get("orders", [])
+            orders = data.get("orders", [])
+            logger.info("IBKR get_orders: %d orders (force=%s)", len(orders), force)
+            return orders
         return []
 
     def place_order(
@@ -282,6 +342,49 @@ class IBKRClient:
                     continue
                 return response
         return response if isinstance(response, dict) else {}
+
+    def search_contracts(self, symbol: str, name: bool = False) -> list[dict]:
+        """
+        GET /iserver/secdef/search?symbol=...&name=...
+
+        Returns the raw IBKR contract search list for conid resolution.
+        Each entry has conid, companyName, symbol, description, sections[].
+        """
+        params = {"symbol": symbol, "name": str(name).lower()}
+        data = self._get("/iserver/secdef/search", params=params)
+        logger.info(
+            "IBKR secdef/search symbol=%s: %d results",
+            symbol, len(data) if isinstance(data, list) else 0,
+        )
+        return data if isinstance(data, list) else []
+
+    def place_order_raw(self, account_id: str, orders: list[dict]) -> Any:
+        """
+        POST /iserver/account/{accountId}/orders — raw, no auto-confirmation.
+
+        Returns the gateway response as-is, which may be:
+          - A confirmation prompt list: [{"id": "...", "message": [...]}]
+          - An order result list:       [{"orderId": ..., "orderStatus": "..."}]
+
+        The caller is responsible for handling the confirmation round-trip.
+        Use confirm_order_reply() to acknowledge each warning.
+        """
+        logger.info("IBKR place_order_raw account=%s orders=%s", account_id, orders)
+        response = self._post(f"/iserver/account/{account_id}/orders", {"orders": orders})
+        logger.info("IBKR place_order_raw response: %s", response)
+        return response
+
+    def confirm_order_reply(self, reply_id: str) -> Any:
+        """
+        POST /iserver/reply/{replyId} body={"confirmed": true}
+
+        Acknowledges an IBKR order warning or question.
+        May return another confirmation prompt or the final order result.
+        """
+        logger.info("IBKR confirm_order_reply id=%s", reply_id)
+        response = self._post(f"/iserver/reply/{reply_id}", {"confirmed": True})
+        logger.info("IBKR confirm_order_reply response: %s", response)
+        return response
 
     def cancel_order(self, account_id: str, order_id: str) -> dict:
         """DELETE /iserver/account/{accountId}/order/{orderId}"""
@@ -374,6 +477,8 @@ class IBKRClient:
             authenticated = bool(status.get("authenticated"))
             if authenticated:
                 accounts = self.get_accounts()
+                logger.info("IBKR iserver/accounts: %s", accounts)
+                self.get_portfolio_accounts()  # logs raw response for diagnostics
         except IBKRClientError as exc:
             error = str(exc)
         except Exception as exc:
