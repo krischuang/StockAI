@@ -113,8 +113,8 @@ export default function RegimePage() {
       if (routeRes && !routeRes.error) {
         setRouting(routeRes.routing)
       }
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e))
     } finally {
       setLoading(false)
     }
