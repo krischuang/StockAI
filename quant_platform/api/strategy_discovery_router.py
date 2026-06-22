@@ -94,21 +94,23 @@ def get_run(run_id: str):
 
 @router.get("/candidates")
 def list_candidates(
-    run_id:      str | None = None,
-    status:      str | None = None,
-    universe:    str | None = None,
-    template:    str | None = None,
-    passed_only: bool       = False,
-    limit:       int        = 200,
-    offset:      int        = 0,
+    run_id:           str | None = None,
+    status:           str | None = None,
+    universe:         str | None = None,
+    template:         str | None = None,
+    passed_only:      bool       = False,
+    include_dry_run:  bool       = False,
+    limit:            int        = 200,
+    offset:           int        = 0,
 ):
-    """List strategy candidates with optional filters."""
+    """List strategy candidates. Excludes dry-run candidates by default."""
     return database.get_strategy_candidates(
         run_id=run_id,
         status=status,
         universe=universe,
         template=template,
         passed_only=passed_only,
+        exclude_dry_run=not include_dry_run,
         limit=limit,
         offset=offset,
     )
@@ -124,9 +126,9 @@ def get_candidate(candidate_id: str):
 
 
 @router.get("/top")
-def get_top_strategies(n: int = 10, run_id: str | None = None):
-    """Return top-N ranked strategies (passed filter, sorted by ranking_score)."""
-    return database.get_top_strategy_candidates(n=n, run_id=run_id)
+def get_top_strategies(n: int = 10, run_id: str | None = None, include_dry_run: bool = False):
+    """Return top-N ranked strategies. Excludes dry-run candidates by default."""
+    return database.get_top_strategy_candidates(n=n, run_id=run_id, exclude_dry_run=not include_dry_run)
 
 
 @router.put("/candidates/{candidate_id}/status")
