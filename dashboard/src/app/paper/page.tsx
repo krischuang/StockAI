@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 import {
   Area,
   AreaChart,
@@ -347,7 +348,7 @@ export default function PaperTradingPage() {
           <p className="text-gray-500 text-sm mt-0.5">Validate strategies with real market data, zero risk</p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/" className="text-gray-500 hover:text-gray-300 text-sm">← Dashboard</a>
+          <Link href="/" className="text-gray-500 hover:text-gray-300 text-sm">← Dashboard</Link>
           <button
             onClick={() => setShowCreate(true)}
             className="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg text-sm font-medium"

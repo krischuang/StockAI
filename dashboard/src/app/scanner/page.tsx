@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -143,8 +144,8 @@ export default function ScannerPage() {
           <p className="text-gray-500 text-sm mt-0.5">Multi-factor asset ranking — momentum, trend, relative strength</p>
         </div>
         <div className="flex items-center gap-3">
-          <a href="/" className="text-gray-500 hover:text-gray-300 text-sm">← Dashboard</a>
-          <a href="/paper" className="text-gray-500 hover:text-gray-300 text-sm">Paper Trading →</a>
+          <Link href="/" className="text-gray-500 hover:text-gray-300 text-sm">← Dashboard</Link>
+          <Link href="/paper" className="text-gray-500 hover:text-gray-300 text-sm">Paper Trading →</Link>
         </div>
       </div>
 

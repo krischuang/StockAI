@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
+import Link from 'next/link'
 
 const API = 'http://localhost:8000'
 
@@ -108,9 +109,9 @@ export default function AlphaLibraryPage() {
           <h1 className="text-2xl font-bold text-white">Alpha Library</h1>
           <p className="text-gray-400 text-sm mt-1">Accepted and promoted alpha formulas ready for deployment</p>
         </div>
-        <a href="/alpha-gen" className="px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm rounded-lg font-medium transition-colors">
+        <Link href="/alpha-gen" className="px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm rounded-lg font-medium transition-colors">
           + Generate More
-        </a>
+        </Link>
       </div>
 
       {/* Summary stats */}
@@ -156,9 +157,9 @@ export default function AlphaLibraryPage() {
           <div className="text-center py-16 space-y-3">
             <div className="text-4xl">🔬</div>
             <div className="text-gray-400 text-sm">No accepted alphas yet.</div>
-            <a href="/alpha-gen" className="inline-block px-4 py-2 bg-violet-700 hover:bg-violet-600 text-white text-sm rounded-lg">
+            <Link href="/alpha-gen" className="inline-block px-4 py-2 bg-violet-700 hover:bg-violet-600 text-white text-sm rounded-lg">
               Go to Alpha Generator
-            </a>
+            </Link>
           </div>
         ) : (
           <div className="overflow-x-auto">

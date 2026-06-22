@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import Link from 'next/link'
 import { useParams, useRouter } from 'next/navigation'
 import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -121,7 +122,7 @@ export default function AlphaDetailPage() {
       {/* Header */}
       <div className="flex items-start justify-between">
         <div>
-          <a href="/alpha-gen" className="text-xs text-gray-500 hover:text-gray-300 mb-2 block">← Back to Generator</a>
+          <Link href="/alpha-gen" className="text-xs text-gray-500 hover:text-gray-300 mb-2 block">← Back to Generator</Link>
           <h1 className="text-xl font-bold text-white font-mono">{alpha.formula_str}</h1>
           <div className="flex items-center gap-3 mt-2">
             <span className="text-xs text-gray-400">depth {alpha.depth} · {alpha.complexity} ops · {alpha.universe}</span>
