@@ -54,6 +54,7 @@ from pydantic import BaseModel
 
 from ..core import cache, database
 from ..execution.safety import load_kill_switch_from_db
+from ..autonomous.scheduler import get_scheduler
 from .alpha_gen_router import alpha_gen_router
 from .autonomous_router import autonomous_router
 from .crypto_router import crypto_router
@@ -72,6 +73,8 @@ from .governance_router import router as governance_router
 from .fund_router import router as fund_router
 from .ibkr_router import router as ibkr_router
 from .strategy_discovery_router import router as strategy_discovery_router
+from .paper_trading_router import router as paper_trading_router
+from .autonomous_os_router import router as autonomous_os_router
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +90,10 @@ async def lifespan(app: FastAPI):
         database.init(_CONFIG["platform"]["database"])
         load_kill_switch_from_db()
         logger.info("Platform initialised from %s", config_path)
+    database.recover_stale_jobs(max_minutes=120)
+    await get_scheduler().start()
     yield
+    await get_scheduler().stop()
 
 
 app = FastAPI(
@@ -130,6 +136,10 @@ app.include_router(fund_router)
 app.include_router(ibkr_router)
 # Strategy Discovery — automated generation, backtest, filter, rank
 app.include_router(strategy_discovery_router)
+# Paper Trading Phase 4 — forward simulation of strategy candidates (no broker)
+app.include_router(paper_trading_router)
+# Autonomous OS Phase 4 — rule-based daily pipeline orchestration
+app.include_router(autonomous_os_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
