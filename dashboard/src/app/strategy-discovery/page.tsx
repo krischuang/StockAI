@@ -16,6 +16,16 @@ interface Run {
   error: string | null
 }
 
+interface FilterRuleResult {
+  rule_name: string
+  actual_value: number | null
+  required_value: number
+  margin_to_pass: number
+  passed: boolean
+  severity: 'low' | 'medium' | 'high' | 'critical'
+  is_warning?: boolean
+}
+
 interface Candidate {
   id: string
   name: string
@@ -25,6 +35,7 @@ interface Candidate {
   filter_passed: number
   rejection_reasons: string[]
   pass_reasons: string[]
+  filter_failure_reasons: FilterRuleResult[]
   ranking_score: number | null
   score_breakdown: Record<string, number> | null
   rank: number | null
@@ -43,6 +54,65 @@ interface Candidate {
   oos_metrics: PeriodMetrics | null
   factors: string[]
   rules: { entry: string[]; exit: string[]; risk: Record<string, number> }
+  candidate_classification?: string
+  filter_warnings?: string[] | string
+  has_warnings?: number
+}
+
+interface RejectionSummary {
+  failed_by_min_trades: number
+  failed_by_max_drawdown: number
+  failed_by_min_oos_sharpe: number
+  failed_by_min_sharpe?: number        // legacy — pre-Phase 4.6 runs
+  failed_by_min_profit_factor: number
+  failed_by_oos_return: number
+  failed_by_multi_stock: number
+  failed_by_recent_3m: number
+  failed_by_oos_sharpe_stability: number
+  warning_counts?: Record<string, number>
+  total_generated: number
+  total_passed: number
+  total_passed_clean?: number
+  total_passed_with_warnings?: number
+  total_failed: number
+  avg_failed_rules_per_candidate: number
+}
+
+interface ClosestCandidate {
+  candidate_id: string
+  strategy_name: string
+  universe: string
+  score: number
+  failed_rule_count: number
+  primary_failure_reason: string | null
+  margin_to_pass: number | null
+  sharpe: number | null
+  profit_factor: number | null
+  trade_count: number | null
+  max_drawdown: number | null
+  oos_return: number | null
+  oos_sharpe: number | null
+  train_sharpe: number | null
+}
+
+interface ScenarioResult {
+  scenario: string
+  config_changes: Record<string, number>
+  would_pass_count: number
+  newly_passing_candidate_ids: string[]
+  remaining_top_failure_reasons: { rule_name: string; count: number }[]
+}
+
+interface FilterDiagnostics {
+  run_id: string
+  rejection_summary: RejectionSummary
+  closest_to_passing: ClosestCandidate[]
+  relaxed_threshold_preview: Record<string, ScenarioResult>
+  failure_reasons_by_candidate: {
+    candidate_id: string
+    name: string
+    filter_failure_reasons: FilterRuleResult[]
+  }[]
 }
 
 interface PeriodMetrics {
@@ -84,12 +154,48 @@ function fmtPF(v: number | null | undefined): string {
   return v.toFixed(2)
 }
 
+// ── Severity helpers ──────────────────────────────────────────────────────────
+
+const SEVERITY_COLOR: Record<string, string> = {
+  critical: 'text-red-400 bg-red-900/20',
+  high:     'text-orange-400 bg-orange-900/20',
+  medium:   'text-yellow-400 bg-yellow-900/20',
+  low:      'text-emerald-400 bg-emerald-900/10',
+}
+
+const RULE_LABEL: Record<string, string> = {
+  min_oos_sharpe:                        'OOS Sharpe',
+  min_sharpe:                            'Min Sharpe (legacy)',
+  max_drawdown:                          'Max Drawdown',
+  min_profit_factor:                     'Min Profit Factor',
+  min_trades:                            'Min Trades',
+  oos_return:                            'OOS Return',
+  min_stocks:                            'Min Stocks',
+  recent_3m:                             'Recent 3M',
+  oos_sharpe_stability:                  'OOS Sharpe Stability',
+  min_full_period_sharpe_warning:        'Full-Period Sharpe (warn)',
+  min_train_sharpe_warning:              'Train Sharpe (warn)',
+  regime_sensitivity:                    'Regime Sensitivity (warn)',
+  require_positive_full_period_sharpe:   'Require +ve Full-Period Sharpe',
+  require_positive_train_sharpe:         'Require +ve Train Sharpe',
+}
+
+function PrimaryFailureBadge({ reason }: { reason: string | null | undefined }) {
+  if (!reason) return <span className="text-gray-600 text-xs">—</span>
+  return (
+    <span className="text-xs px-1.5 py-0.5 rounded bg-red-900/30 text-red-400 font-mono">
+      {RULE_LABEL[reason] ?? reason}
+    </span>
+  )
+}
+
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     GENERATED:               'bg-gray-700 text-gray-300',
     BACKTESTING:             'bg-blue-900/60 text-blue-300',
     FAILED_FILTER:           'bg-red-900/60 text-red-400',
     PASSED_BACKTEST:         'bg-emerald-900/60 text-emerald-300',
+    PASSED_WITH_WARNINGS:    'bg-amber-900/60 text-amber-300',
     PAPER_TRADING_CANDIDATE: 'bg-purple-900/60 text-purple-300',
     PAPER_TRADING:           'bg-violet-900/60 text-violet-300',
     LIVE_READY:              'bg-yellow-900/60 text-yellow-300',
@@ -239,11 +345,384 @@ function PeriodTable({ train, val, oos }: {
   )
 }
 
+// ── Filter rule diagnostics table ─────────────────────────────────────────────
+
+function FilterRulesTable({ rules }: { rules: FilterRuleResult[] }) {
+  if (!rules || rules.length === 0) return null
+  const hardRules = rules.filter(r => !r.is_warning)
+  const warnRules = rules.filter(r => r.is_warning)
+  const RuleRows = ({ rows }: { rows: FilterRuleResult[] }) => (
+    <>
+      {rows.map(r => {
+        const isWarnFailed = r.is_warning && !r.passed
+        return (
+          <tr key={r.rule_name} className={`border-b border-gray-800/40 ${isWarnFailed ? 'bg-amber-950/20' : ''}`}>
+            <td className="py-1 pr-3 font-medium">
+              <span className={r.is_warning ? 'text-amber-300/80' : 'text-gray-300'}>
+                {RULE_LABEL[r.rule_name] ?? r.rule_name}
+              </span>
+              {r.is_warning && (
+                <span className="ml-1.5 text-xs px-1 py-0.5 rounded bg-amber-900/30 text-amber-400">warn</span>
+              )}
+            </td>
+            <td className={`py-1 px-2 text-right font-mono ${
+              r.passed ? 'text-gray-300' : r.is_warning ? 'text-amber-300' : 'text-red-300'
+            }`}>
+              {r.actual_value != null ? r.actual_value.toFixed(3) : '—'}
+            </td>
+            <td className="py-1 px-2 text-right font-mono text-gray-400">
+              {r.required_value.toFixed(3)}
+            </td>
+            <td className={`py-1 px-2 text-right font-mono ${
+              r.margin_to_pass >= 0 ? 'text-emerald-400' : r.is_warning ? 'text-amber-400' : 'text-red-400'
+            }`}>
+              {r.margin_to_pass >= 0 ? '+' : ''}{r.margin_to_pass.toFixed(3)}
+            </td>
+            <td className="py-1 px-2 text-right">
+              {!r.passed && (
+                <span className={`px-1.5 py-0.5 rounded text-xs ${
+                  r.is_warning ? 'text-amber-400 bg-amber-900/20' : (SEVERITY_COLOR[r.severity] ?? 'text-gray-400')
+                }`}>
+                  {r.severity}
+                </span>
+              )}
+            </td>
+            <td className="py-1 pl-2 text-right">
+              {r.passed
+                ? <span className="text-emerald-400">✓</span>
+                : r.is_warning
+                ? <span className="text-amber-400">⚠</span>
+                : <span className="text-red-400">✗</span>
+              }
+            </td>
+          </tr>
+        )
+      })}
+    </>
+  )
+  return (
+    <div>
+      <div className="text-xs text-gray-500 mb-2">Filter Rule Details</div>
+      <table className="w-full text-xs">
+        <thead>
+          <tr className="text-gray-500 border-b border-gray-800">
+            <th className="text-left py-1 pr-3 font-medium">Rule</th>
+            <th className="text-right py-1 px-2 font-medium">Actual</th>
+            <th className="text-right py-1 px-2 font-medium">Required</th>
+            <th className="text-right py-1 px-2 font-medium">Gap</th>
+            <th className="text-right py-1 px-2 font-medium">Severity</th>
+            <th className="text-right py-1 pl-2 font-medium">Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          <RuleRows rows={hardRules} />
+          {warnRules.length > 0 && (
+            <>
+              <tr>
+                <td colSpan={6} className="pt-2 pb-1 text-xs text-amber-500/70 font-medium">
+                  — Soft warnings (never hard-fail) —
+                </td>
+              </tr>
+              <RuleRows rows={warnRules} />
+            </>
+          )}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+// ── Failure Breakdown panel ────────────────────────────────────────────────────
+
+function FailureBreakdownPanel({ summary }: { summary: RejectionSummary }) {
+  const rows = [
+    { key: 'failed_by_min_oos_sharpe',       label: 'OOS Sharpe (primary gate)' },
+    { key: 'failed_by_min_profit_factor',    label: 'Min Profit Factor' },
+    { key: 'failed_by_min_trades',           label: 'Min Trades' },
+    { key: 'failed_by_oos_return',           label: 'OOS Return' },
+    { key: 'failed_by_oos_sharpe_stability', label: 'OOS Sharpe Stability' },
+    { key: 'failed_by_max_drawdown',         label: 'Max Drawdown' },
+    { key: 'failed_by_recent_3m',            label: 'Recent 3M' },
+    { key: 'failed_by_multi_stock',          label: 'Multi-Stock' },
+  ] as const
+
+  const summaryMap = summary as unknown as Record<string, number>
+  const maxCount = Math.max(...rows.map(r => summaryMap[r.key] ?? 0), 1)
+
+  return (
+    <div className="bg-gray-900 border border-gray-800 rounded-lg p-4">
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-3">
+          <div className="text-xs text-gray-400 font-medium uppercase tracking-wide">
+            Failure Breakdown
+          </div>
+          {(summary.total_passed_with_warnings ?? 0) > 0 && (
+            <span className="text-xs px-2 py-0.5 rounded bg-amber-900/30 text-amber-300 border border-amber-800/40">
+              {summary.total_passed_with_warnings} passed with warnings
+            </span>
+          )}
+          {(summary.total_passed_clean ?? 0) > 0 && (
+            <span className="text-xs px-2 py-0.5 rounded bg-emerald-900/30 text-emerald-300 border border-emerald-800/40">
+              {summary.total_passed_clean} clean passes
+            </span>
+          )}
+        </div>
+        <div className="text-xs text-gray-500">
+          avg {summary.avg_failed_rules_per_candidate.toFixed(1)} rules failed / candidate
+        </div>
+      </div>
+      <div className="space-y-2">
+        {rows.map(({ key, label }) => {
+          const count = summaryMap[key] ?? 0
+          const pct   = Math.round((count / Math.max(summary.total_failed, 1)) * 100)
+          const barW  = Math.round((count / maxCount) * 100)
+          return (
+            <div key={key} className="flex items-center gap-3">
+              <div className="w-36 text-xs text-gray-400 shrink-0">{label}</div>
+              <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-red-600/70 rounded-full"
+                  style={{ width: `${barW}%` }}
+                />
+              </div>
+              <div className="text-xs font-mono text-gray-300 w-8 text-right">{count}</div>
+              <div className="text-xs text-gray-600 w-10 text-right">{pct}%</div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+// ── Closest-to-passing section ─────────────────────────────────────────────────
+
+function ClosestToPassingSection({ items }: { items: ClosestCandidate[] }) {
+  if (!items || items.length === 0) return null
+  return (
+    <div className="mt-6">
+      <div className="text-xs text-gray-500 uppercase tracking-widest mb-3">
+        Closest-to-Passing Candidates (top {items.length})
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="text-gray-500 border-b border-gray-800">
+              <th className="text-left py-1.5 pr-3 font-medium">Strategy</th>
+              <th className="text-left py-1.5 px-2 font-medium">Universe</th>
+              <th className="text-center py-1.5 px-2 font-medium">Failed Rules</th>
+              <th className="text-left py-1.5 px-2 font-medium">Primary Failure</th>
+              <th className="text-right py-1.5 px-2 font-medium">Gap</th>
+              <th className="text-right py-1.5 px-2 font-medium">Sharpe</th>
+              <th className="text-right py-1.5 px-2 font-medium">PF</th>
+              <th className="text-right py-1.5 px-2 font-medium">OOS Ret</th>
+              <th className="text-right py-1.5 pl-2 font-medium">Train→OOS Sharpe</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item, i) => (
+              <tr key={item.candidate_id} className="border-b border-gray-800/40 hover:bg-gray-900/50">
+                <td className="py-1.5 pr-3">
+                  <div className="text-gray-200 font-medium">{item.strategy_name}</div>
+                  <div className="text-gray-600 font-mono">{item.candidate_id.slice(0, 8)}…</div>
+                </td>
+                <td className="py-1.5 px-2 text-gray-400">{item.universe}</td>
+                <td className="py-1.5 px-2 text-center">
+                  <span className={`px-1.5 py-0.5 rounded font-mono font-medium ${
+                    item.failed_rule_count === 1 ? 'bg-yellow-900/40 text-yellow-300' :
+                    item.failed_rule_count <= 2  ? 'bg-orange-900/40 text-orange-300' :
+                    'bg-red-900/40 text-red-300'
+                  }`}>
+                    {item.failed_rule_count}
+                  </span>
+                </td>
+                <td className="py-1.5 px-2">
+                  <PrimaryFailureBadge reason={item.primary_failure_reason} />
+                </td>
+                <td className={`py-1.5 px-2 text-right font-mono ${
+                  (item.margin_to_pass ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'
+                }`}>
+                  {item.margin_to_pass != null
+                    ? `${item.margin_to_pass >= 0 ? '+' : ''}${item.margin_to_pass.toFixed(3)}`
+                    : '—'}
+                </td>
+                <td className="py-1.5 px-2 text-right font-mono text-gray-300">
+                  {item.sharpe != null ? item.sharpe.toFixed(2) : '—'}
+                </td>
+                <td className="py-1.5 px-2 text-right font-mono text-gray-300">
+                  {item.profit_factor != null ? item.profit_factor.toFixed(2) : '—'}
+                </td>
+                <td className={`py-1.5 px-2 text-right font-mono ${
+                  (item.oos_return ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'
+                }`}>
+                  {item.oos_return != null ? fmtPct(item.oos_return) : '—'}
+                </td>
+                <td className="py-1.5 pl-2 text-right font-mono text-gray-400">
+                  {item.train_sharpe != null ? item.train_sharpe.toFixed(2) : '—'}
+                  {' → '}
+                  {item.oos_sharpe != null ? item.oos_sharpe.toFixed(2) : '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+// ── Relaxed threshold preview section ─────────────────────────────────────────
+
+const SCENARIO_DESCRIPTION: Record<string, string> = {
+  A: 'Min OOS Sharpe → 0.7',
+  B: 'OOS Stability ratio → 0.3',
+  C: 'Min Profit Factor → 1.1',
+  D: 'Min Trades → 20',
+  E: 'Min OOS Sharpe → 0.7 + OOS Stability → 0.3 + Min PF → 1.1',
+}
+
+function RelaxedPreviewSection({
+  preview,
+  totalFailed,
+}: {
+  preview: Record<string, ScenarioResult>
+  totalFailed: number
+}) {
+  const [expanded, setExpanded] = useState<string | null>(null)
+  const scenarios = Object.values(preview)
+  if (!scenarios.length) return null
+
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-3 mb-3">
+        <div className="text-xs text-gray-500 uppercase tracking-widest">
+          Relaxed Threshold Preview
+        </div>
+        <span className="text-xs text-gray-600 italic">
+          (read-only — thresholds are not changed)
+        </span>
+      </div>
+      <div className="grid grid-cols-5 gap-2 mb-4">
+        {scenarios.map(s => {
+          const pct = totalFailed > 0 ? Math.round((s.would_pass_count / totalFailed) * 100) : 0
+          const isSelected = expanded === s.scenario
+          return (
+            <button
+              key={s.scenario}
+              onClick={() => setExpanded(isSelected ? null : s.scenario)}
+              className={`p-3 rounded-lg border text-left transition ${
+                isSelected
+                  ? 'bg-blue-900/30 border-blue-700'
+                  : 'bg-gray-900 border-gray-800 hover:border-gray-700'
+              }`}
+            >
+              <div className="text-lg font-bold text-white font-mono">{s.would_pass_count}</div>
+              <div className="text-xs text-gray-400 mt-0.5">newly pass</div>
+              <div className="text-xs text-gray-600 mt-1">{pct}% of failed</div>
+              <div className="mt-2 font-semibold text-blue-400 text-xs">Scenario {s.scenario}</div>
+              <div className="text-xs text-gray-500 mt-0.5 leading-tight">
+                {SCENARIO_DESCRIPTION[s.scenario]}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+
+      {expanded && preview[expanded] && (
+        <div className="bg-gray-900/50 border border-gray-800 rounded-lg p-4">
+          <div className="flex items-center gap-2 mb-3">
+            <span className="text-sm font-medium text-white">Scenario {expanded}</span>
+            <span className="text-xs text-gray-500">— {SCENARIO_DESCRIPTION[expanded]}</span>
+          </div>
+          <div className="text-xs text-gray-400 mb-3">
+            {preview[expanded].would_pass_count} candidates would newly pass
+          </div>
+          {preview[expanded].remaining_top_failure_reasons.length > 0 && (
+            <div>
+              <div className="text-xs text-gray-500 mb-2">Remaining top failure reasons:</div>
+              <div className="space-y-1">
+                {preview[expanded].remaining_top_failure_reasons.map(r => (
+                  <div key={r.rule_name} className="flex items-center gap-2 text-xs">
+                    <span className="text-gray-400 w-40">{RULE_LABEL[r.rule_name] ?? r.rule_name}</span>
+                    <div className="flex-1 h-1 bg-gray-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-orange-600/60 rounded-full"
+                        style={{
+                          width: `${Math.round(
+                            (r.count / Math.max(...preview[expanded].remaining_top_failure_reasons.map(x => x.count), 1)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <span className="text-gray-300 font-mono w-8 text-right">{r.count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Candidate detail card (expandable row) ─────────────────────────────────────
 
 function CandidateDetail({ c }: { c: Candidate }) {
+  const isWarning  = c.candidate_classification === 'PASSED_WITH_WARNINGS'
+  const warnList: string[] = Array.isArray(c.filter_warnings)
+    ? c.filter_warnings as string[]
+    : typeof c.filter_warnings === 'string' && c.filter_warnings
+      ? (() => { try { return JSON.parse(c.filter_warnings as string) } catch { return [] } })()
+      : []
+
+  const hasRegimeSensitivity = (c.filter_failure_reasons ?? []).some(
+    r => r.rule_name === 'regime_sensitivity' && !r.passed
+  )
+
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-lg p-4 space-y-4">
+
+      {/* PASSED_WITH_WARNINGS alert */}
+      {isWarning && (
+        <div className="flex gap-3 p-3 bg-amber-950/40 border border-amber-800/50 rounded-lg">
+          <div className="text-amber-400 text-lg leading-none pt-0.5">⚠</div>
+          <div className="flex-1">
+            <div className="text-xs font-semibold text-amber-300 mb-1">
+              Passed with warnings — human review required before promotion
+            </div>
+            <div className="text-xs text-amber-400/80 mb-2">
+              All hard filter rules passed, but soft warnings were triggered.
+              This candidate will NOT be auto-promoted by the Autonomous OS.
+            </div>
+            {warnList.length > 0 && (
+              <ul className="space-y-0.5">
+                {warnList.map((w, i) => (
+                  <li key={i} className="text-xs text-amber-300/70 flex gap-1.5">
+                    <span className="shrink-0">•</span>{w}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Regime sensitivity call-out */}
+      {hasRegimeSensitivity && (
+        <div className="flex gap-3 p-3 bg-orange-950/30 border border-orange-800/40 rounded-lg">
+          <div className="text-orange-400 text-lg leading-none pt-0.5">⚑</div>
+          <div>
+            <div className="text-xs font-semibold text-orange-300 mb-0.5">Regime sensitivity detected</div>
+            <div className="text-xs text-orange-400/70">
+              OOS Sharpe is strong but train Sharpe is weak. This strategy may only work in
+              the post-2024 market regime. Performance during 2020–2023 (COVID / bear market)
+              was poor. Consider whether regime is likely to persist before promoting.
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Strategy definition */}
       <div className="grid grid-cols-2 gap-4">
         <div>
@@ -292,25 +771,32 @@ function CandidateDetail({ c }: { c: Candidate }) {
         </div>
       </div>
 
-      {/* Filter reasons */}
-      <div className="grid grid-cols-2 gap-3">
-        {c.rejection_reasons?.length > 0 && (
-          <div>
-            <div className="text-xs text-red-500 mb-1">Rejection reasons</div>
-            {c.rejection_reasons.map((r, i) => (
-              <div key={i} className="text-xs text-red-400 bg-red-900/10 rounded px-2 py-0.5 mb-1">✗ {r}</div>
-            ))}
-          </div>
-        )}
-        {c.pass_reasons?.length > 0 && (
-          <div>
-            <div className="text-xs text-emerald-500 mb-1">Pass reasons</div>
-            {c.pass_reasons.map((r, i) => (
-              <div key={i} className="text-xs text-emerald-400 bg-emerald-900/10 rounded px-2 py-0.5 mb-1">✓ {r}</div>
-            ))}
-          </div>
-        )}
-      </div>
+      {/* Structured filter rule diagnostics */}
+      {c.filter_failure_reasons?.length > 0 && (
+        <FilterRulesTable rules={c.filter_failure_reasons} />
+      )}
+
+      {/* Legacy text reasons (shown only when no structured data) */}
+      {(!c.filter_failure_reasons?.length) && (
+        <div className="grid grid-cols-2 gap-3">
+          {c.rejection_reasons?.length > 0 && (
+            <div>
+              <div className="text-xs text-red-500 mb-1">Rejection reasons</div>
+              {c.rejection_reasons.map((r, i) => (
+                <div key={i} className="text-xs text-red-400 bg-red-900/10 rounded px-2 py-0.5 mb-1">✗ {r}</div>
+              ))}
+            </div>
+          )}
+          {c.pass_reasons?.length > 0 && (
+            <div>
+              <div className="text-xs text-emerald-500 mb-1">Pass reasons</div>
+              {c.pass_reasons.map((r, i) => (
+                <div key={i} className="text-xs text-emerald-400 bg-emerald-900/10 rounded px-2 py-0.5 mb-1">✓ {r}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Paper Trading CTA */}
       {(c.status === 'PAPER_TRADING_CANDIDATE' || c.status === 'PAPER_TRADING') && (
@@ -362,7 +848,7 @@ function RunModal({ onClose, onStart }: {
 }) {
   const [nStrategies, setN] = useState(100)
   const [universes, setUniverses] = useState<string[]>(['NASDAQ20'])
-  const [minSharpe, setMinSharpe] = useState(1.0)
+  const [minOosSharpe, setMinOosSharpe] = useState(0.8)
   const [maxDD, setMaxDD] = useState(0.25)
   const [minTrades, setMinTrades] = useState(30)
   const [minPF, setMinPF] = useState(1.2)
@@ -411,7 +897,7 @@ function RunModal({ onClose, onStart }: {
         <div className="text-xs text-gray-500 font-medium uppercase tracking-wide">Filter Thresholds</div>
         <div className="grid grid-cols-2 gap-3">
           {[
-            { label: 'Min Sharpe',      val: minSharpe, set: setMinSharpe, step: 0.1 },
+            { label: 'Min OOS Sharpe',  val: minOosSharpe, set: setMinOosSharpe, step: 0.1 },
             { label: 'Max Drawdown',    val: maxDD,     set: setMaxDD,     step: 0.01 },
             { label: 'Min Trades',      val: minTrades, set: setMinTrades, step: 5 },
             { label: 'Min Profit Factor', val: minPF,   set: setMinPF,     step: 0.1 },
@@ -433,7 +919,7 @@ function RunModal({ onClose, onStart }: {
               n_strategies: nStrategies,
               universes,
               filter_config: {
-                min_sharpe: minSharpe,
+                min_oos_sharpe: minOosSharpe,
                 max_drawdown: maxDD,
                 min_trades: minTrades,
                 min_profit_factor: minPF,
@@ -460,13 +946,14 @@ function RunModal({ onClose, onStart }: {
 
 // ── Main page ──────────────────────────────────────────────────────────────────
 
-type Tab = 'all' | 'passed' | 'failed' | 'top10'
+type Tab = 'all' | 'passed' | 'failed' | 'top10' | 'closest'
 
 export default function StrategyDiscoveryPage() {
   const [runs, setRuns]             = useState<Run[]>([])
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [stats, setStats]           = useState<Stats | null>(null)
-  const [, setActiveRun]   = useState<string | null>(null)
+  const [diagnostics, setDiagnostics] = useState<FilterDiagnostics | null>(null)
+  const [activeRunId, setActiveRunId] = useState<string | null>(null)
   const [tab, setTab]               = useState<Tab>('all')
   const [expanded, setExpanded]     = useState<string | null>(null)
   const [showModal, setShowModal]   = useState(false)
@@ -484,15 +971,16 @@ export default function StrategyDiscoveryPage() {
       setRuns(runsData)
       setStats(statsData)
 
-      // Determine which run to show
       const latestRunId = runId ?? runsData[0]?.id
       if (!latestRunId) return
 
-      setActiveRun(latestRunId)
-      const cRes = await fetch(
-        `${API}/api/strategy-discovery/candidates?run_id=${latestRunId}&limit=500`
-      )
+      setActiveRunId(latestRunId)
+      const [cRes, diagRes] = await Promise.all([
+        fetch(`${API}/api/strategy-discovery/candidates?run_id=${latestRunId}&limit=500`),
+        fetch(`${API}/api/strategy-discovery/runs/${latestRunId}/filter-diagnostics`),
+      ])
       setCandidates(await cRes.json())
+      if (diagRes.ok) setDiagnostics(await diagRes.json())
     } catch {
       // silently ignore fetch errors
     }
@@ -530,9 +1018,10 @@ export default function StrategyDiscoveryPage() {
 
   // Filter candidates by tab
   const filtered = candidates.filter(c => {
-    if (tab === 'passed') return c.filter_passed === 1
-    if (tab === 'failed') return c.filter_passed === 0
-    if (tab === 'top10')  return c.filter_passed === 1 && c.rank != null && c.rank <= 10
+    if (tab === 'passed')  return c.filter_passed === 1
+    if (tab === 'failed')  return c.filter_passed === 0
+    if (tab === 'top10')   return c.filter_passed === 1 && c.rank != null && c.rank <= 10
+    if (tab === 'closest') return c.filter_passed === 0
     return true
   }).sort((a, b) => {
     if (tab === 'top10' || tab === 'passed') {
@@ -606,13 +1095,30 @@ export default function StrategyDiscoveryPage() {
         </div>
       )}
 
+      {/* Failure Breakdown panel — shown when we have diagnostics and there are failures */}
+      {diagnostics && diagnostics.rejection_summary.total_failed > 0 && (
+        <div className="mb-4">
+          <FailureBreakdownPanel summary={diagnostics.rejection_summary} />
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex gap-1 mb-4 bg-gray-900 rounded-lg p-1 w-fit border border-gray-800">
         {[
-          { id: 'all',    label: `All (${candidates.length})` },
-          { id: 'passed', label: `Passed (${candidates.filter(c => c.filter_passed).length})` },
-          { id: 'failed', label: `Failed (${candidates.filter(c => !c.filter_passed).length})` },
-          { id: 'top10',  label: 'Top 10' },
+          { id: 'all',     label: `All (${candidates.length})` },
+          {
+            id: 'passed',
+            label: (() => {
+              const clean = candidates.filter(c => c.candidate_classification === 'PASSED_FILTER').length
+              const warn  = candidates.filter(c => c.candidate_classification === 'PASSED_WITH_WARNINGS').length
+              const total = candidates.filter(c => c.filter_passed).length
+              if (warn > 0) return `Passed (${clean} clean + ${warn} ⚠)`
+              return `Passed (${total})`
+            })(),
+          },
+          { id: 'failed',  label: `Failed (${candidates.filter(c => !c.filter_passed).length})` },
+          { id: 'top10',   label: 'Top 10' },
+          { id: 'closest', label: `Closest to Passing` },
         ].map(({ id, label }) => (
           <button
             key={id}
@@ -628,8 +1134,13 @@ export default function StrategyDiscoveryPage() {
         ))}
       </div>
 
-      {/* Candidate table */}
-      {filtered.length === 0 ? (
+      {/* Closest-to-passing tab content */}
+      {tab === 'closest' && diagnostics && (
+        <ClosestToPassingSection items={diagnostics.closest_to_passing} />
+      )}
+
+      {/* Candidate table — hidden on closest tab */}
+      {tab !== 'closest' && (filtered.length === 0 ? (
         <div className="text-center py-16 text-gray-500">
           {candidates.length === 0
             ? 'No strategies yet — start a discovery run to generate candidates.'
@@ -638,7 +1149,7 @@ export default function StrategyDiscoveryPage() {
       ) : (
         <div className="space-y-1">
           {/* Column headers */}
-          <div className="grid grid-cols-[28px_2fr_100px_90px_70px_70px_70px_70px_70px_110px_80px] gap-2 px-3 py-1 text-xs text-gray-500 font-medium border-b border-gray-800">
+          <div className="grid grid-cols-[28px_2fr_100px_90px_70px_70px_70px_70px_70px_140px_110px_80px] gap-2 px-3 py-1 text-xs text-gray-500 font-medium border-b border-gray-800">
             <span>#</span>
             <span>Strategy</span>
             <span>Universe</span>
@@ -648,17 +1159,21 @@ export default function StrategyDiscoveryPage() {
             <span className="text-right">Max DD</span>
             <span className="text-right">Trades</span>
             <span className="text-right">3M</span>
+            <span>Primary Failure</span>
             <span>Score</span>
             <span className="text-right">Curve</span>
           </div>
 
           {filtered.map((c, idx) => {
+            const primaryFailure = c.filter_failure_reasons
+              ? c.filter_failure_reasons.find(r => !r.passed)?.rule_name
+              : undefined
             const isOpen = expanded === c.id
             return (
               <div key={c.id}>
                 <div
                   onClick={() => setExpanded(isOpen ? null : c.id)}
-                  className={`grid grid-cols-[28px_2fr_100px_90px_70px_70px_70px_70px_70px_110px_80px] gap-2 px-3 py-2 rounded-lg cursor-pointer text-sm transition ${
+                  className={`grid grid-cols-[28px_2fr_100px_90px_70px_70px_70px_70px_70px_140px_110px_80px] gap-2 px-3 py-2 rounded-lg cursor-pointer text-sm transition ${
                     isOpen
                       ? 'bg-gray-800 border border-gray-700'
                       : 'hover:bg-gray-900 border border-transparent'
@@ -704,6 +1219,10 @@ export default function StrategyDiscoveryPage() {
                   </span>
 
                   <div className="self-center">
+                    <PrimaryFailureBadge reason={primaryFailure} />
+                  </div>
+
+                  <div className="self-center">
                     <ScoreBar value={c.ranking_score} />
                   </div>
 
@@ -721,10 +1240,10 @@ export default function StrategyDiscoveryPage() {
             )
           })}
         </div>
-      )}
+      ))}
 
       {/* Top-10 leaderboard (always visible below) */}
-      {tab !== 'top10' && candidates.filter(c => c.filter_passed && c.rank != null && c.rank <= 10).length > 0 && (
+      {tab !== 'top10' && tab !== 'closest' && candidates.filter(c => c.filter_passed && c.rank != null && c.rank <= 10).length > 0 && (
         <div className="mt-8">
           <div className="text-xs text-gray-500 uppercase tracking-widest mb-3">Top 10 Ranked Strategies</div>
           <div className="grid grid-cols-2 gap-3">
@@ -766,6 +1285,14 @@ export default function StrategyDiscoveryPage() {
               ))}
           </div>
         </div>
+      )}
+
+      {/* Relaxed threshold preview — always shown when diagnostics available */}
+      {diagnostics && diagnostics.relaxed_threshold_preview && (
+        <RelaxedPreviewSection
+          preview={diagnostics.relaxed_threshold_preview}
+          totalFailed={diagnostics.rejection_summary.total_failed}
+        />
       )}
     </div>
   )

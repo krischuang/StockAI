@@ -28,7 +28,10 @@ def init(path: str | Path) -> None:
         _upgrade_schema_ibkr_v2(conn)
         _upgrade_schema_sd(conn)
         _upgrade_schema_sd_v2(conn)
+        _upgrade_schema_sd_v3(conn)
+        _upgrade_schema_sd_v4(conn)
         _upgrade_schema_pt(conn)
+        _upgrade_schema_pt_v1(conn)
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
         _upgrade_schema_hygiene_v1(conn)
@@ -2954,6 +2957,18 @@ def _upgrade_schema_sd_v2(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "strategy_candidates", col, defn)
 
 
+def _upgrade_schema_sd_v3(conn: sqlite3.Connection) -> None:
+    """Add structured per-rule filter diagnostics to strategy_candidates."""
+    _add_column_if_missing(conn, "strategy_candidates", "filter_failure_reasons", "TEXT")
+
+
+def _upgrade_schema_sd_v4(conn: sqlite3.Connection) -> None:
+    """Add OOS-first classification columns to strategy_candidates."""
+    _add_column_if_missing(conn, "strategy_candidates", "candidate_classification", "TEXT")
+    _add_column_if_missing(conn, "strategy_candidates", "filter_warnings",          "TEXT")
+    _add_column_if_missing(conn, "strategy_candidates", "has_warnings",             "INTEGER NOT NULL DEFAULT 0")
+
+
 def create_sd_run(run_id: str, config: str = "") -> None:
     with _connect() as conn:
         conn.execute(
@@ -3287,6 +3302,11 @@ def _upgrade_schema_pt(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _upgrade_schema_pt_v1(conn: sqlite3.Connection) -> None:
+    """Phase 4.6 — persist last step error message on paper_trading_sessions."""
+    _add_column_if_missing(conn, "paper_trading_sessions", "last_error", "TEXT NOT NULL DEFAULT ''")
+
+
 # ── Accounts ──────────────────────────────────────────────────────────────────
 
 def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: str = "USD") -> dict:
@@ -3327,11 +3347,18 @@ def create_paper_session(
 def get_paper_sessions(status: str | None = None, limit: int = 50) -> list[dict]:
     conditions, params = [], []
     if status:
-        conditions.append("status=?"); params.append(status)
+        conditions.append("s.status=?"); params.append(status)
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     with _connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM paper_trading_sessions {where} ORDER BY started_at DESC LIMIT ?",
+            f"""SELECT s.*,
+                       sc.name     AS candidate_name,
+                       sc.universe AS candidate_universe
+                FROM paper_trading_sessions s
+                LEFT JOIN strategy_candidates sc
+                       ON s.strategy_candidate_id = sc.id
+                {where}
+                ORDER BY s.started_at DESC LIMIT ?""",
             params + [limit],
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
@@ -3497,6 +3524,20 @@ def update_paper_equity_drawdown(point_id: str, drawdown: float) -> None:
             "UPDATE paper_trading_equity_curve SET drawdown=? WHERE id=?",
             (drawdown, point_id),
         )
+
+
+def delete_paper_session(session_id: str) -> None:
+    """Delete a session and all its associated rows (signals, orders, positions, trades, equity)."""
+    with _connect() as conn:
+        for table in (
+            "paper_trading_equity_curve",
+            "paper_trading_trades",
+            "paper_trading_positions",
+            "paper_trading_orders",
+            "paper_trading_signals",
+        ):
+            conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
+        conn.execute("DELETE FROM paper_trading_sessions WHERE id=?", (session_id,))
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────

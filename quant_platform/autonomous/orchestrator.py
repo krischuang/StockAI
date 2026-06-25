@@ -655,10 +655,11 @@ class PipelineOrchestrator:
         dry_run    = context.get("__dry_run__", False)
         scores     = context.get("suspicion_scoring", {}).get("scores", [])
         scores_map = {s["id"]: s for s in scores}
-        promoted   = 0
-        skipped    = 0
+        promoted     = 0
+        skipped      = 0
         would_promote: list[dict] = []
         would_reject:  list[dict] = []
+        would_review:  list[dict] = []
 
         for cid, score_info in scores_map.items():
             candidate = database.get_strategy_candidate(cid)
@@ -682,6 +683,33 @@ class PipelineOrchestrator:
                 StrategyStatus.PAPER_TRADING.value,
                 StrategyStatus.LIVE_READY.value,
             ):
+                skipped += 1
+                continue
+
+            # PASSED_WITH_WARNINGS candidates require human review — never auto-promote
+            if candidate.get("candidate_classification") == "PASSED_WITH_WARNINGS":
+                candidate_name = candidate.get("name", cid[:8])
+                warning_reasons = candidate.get("filter_warnings") or []
+                if isinstance(warning_reasons, str):
+                    import json as _json
+                    try:
+                        warning_reasons = _json.loads(warning_reasons)
+                    except Exception:
+                        warning_reasons = []
+                would_review.append({
+                    "id":             cid,
+                    "name":           candidate_name,
+                    "warning_reasons": warning_reasons,
+                    "reason":         "PASSED_WITH_WARNINGS — requires human review before promotion",
+                })
+                database.save_candidate_event({
+                    "candidate_id": cid,
+                    "event_type":   "REVIEW_REQUIRED",
+                    "reason":       "PASSED_WITH_WARNINGS: auto-promotion blocked; human review required",
+                    "metadata":     {"warning_reasons": warning_reasons},
+                    "job_id":       job_id,
+                    "dry_run":      dry_run,
+                })
                 skipped += 1
                 continue
 
@@ -837,6 +865,7 @@ class PipelineOrchestrator:
             "skipped":       skipped,
             "would_promote": would_promote if dry_run else [],
             "would_reject":  would_reject  if dry_run else [],
+            "would_review":  would_review,
             "dry_run":       dry_run,
         }
 

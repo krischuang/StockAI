@@ -98,8 +98,13 @@ class StrategyDiscoveryPipeline:
                 database.update_strategy_candidate_rank(
                     c["id"], c.get("rank"), c.get("ranking_score")
                 )
-            # Mark top-10 as PAPER_TRADING_CANDIDATE
-            for c in ranked[:10]:
+            # Only PASSED_FILTER (no warnings) candidates can be auto-promoted.
+            # PASSED_WITH_WARNINGS requires human review first.
+            clean_ranked = [
+                c for c in ranked
+                if c.get("candidate_classification") == "PASSED_FILTER"
+            ]
+            for c in clean_ranked[:10]:
                 database.set_strategy_candidate_status(
                     c["id"], StrategyStatus.PAPER_TRADING_CANDIDATE.value
                 )
@@ -165,36 +170,44 @@ class StrategyDiscoveryPipeline:
 
         return self._make_row(
             strategy, run_id,
-            period_results   = period_results,
-            full_equity      = full_equity,
-            all_trades       = all_trades,
-            recent_3m        = recent_3m,
-            passing_stocks   = passing_stocks,
-            full_dict        = full_dict,
-            filter_passed    = filter_res.passed,
-            rejection_reasons = filter_res.rejection_reasons,
-            pass_reasons     = filter_res.pass_reasons,
+            period_results         = period_results,
+            full_equity            = full_equity,
+            all_trades             = all_trades,
+            recent_3m              = recent_3m,
+            passing_stocks         = passing_stocks,
+            full_dict              = full_dict,
+            filter_passed          = filter_res.passed,
+            rejection_reasons      = filter_res.rejection_reasons,
+            pass_reasons           = filter_res.pass_reasons,
+            filter_diagnostics     = filter_res.filter_diagnostics,
+            candidate_classification = filter_res.classification,
+            warning_reasons        = filter_res.warning_reasons,
         )
 
     def _make_row(
         self,
-        strategy:          StrategyDefinition,
-        run_id:            str,
-        period_results:    dict,
+        strategy:                StrategyDefinition,
+        run_id:                  str,
+        period_results:          dict,
         full_equity,
-        all_trades:        list,
-        recent_3m:         float,
-        passing_stocks:    list[str],
-        full_dict:         dict | None = None,
-        filter_passed:     bool = False,
-        rejection_reasons: list[str] | None = None,
-        pass_reasons:      list[str] | None = None,
+        all_trades:              list,
+        recent_3m:               float,
+        passing_stocks:          list[str],
+        full_dict:               dict | None = None,
+        filter_passed:           bool = False,
+        rejection_reasons:       list[str] | None = None,
+        pass_reasons:            list[str] | None = None,
+        filter_diagnostics:      list | None = None,
+        candidate_classification: str = "FAILED_FILTER",
+        warning_reasons:         list[str] | None = None,
     ) -> dict:
         import pandas as pd
 
-        full_dict        = full_dict or {}
-        rejection_reasons = rejection_reasons or []
-        pass_reasons      = pass_reasons or []
+        full_dict          = full_dict or {}
+        rejection_reasons  = rejection_reasons or []
+        pass_reasons       = pass_reasons or []
+        filter_diagnostics = filter_diagnostics or []
+        warning_reasons    = warning_reasons or []
 
         score = score_candidate(
             full_metrics    = full_dict,
@@ -203,11 +216,12 @@ class StrategyDiscoveryPipeline:
             weights         = self.ranking_weights,
         )
 
-        status = (
-            StrategyStatus.PASSED_BACKTEST.value
-            if filter_passed
-            else StrategyStatus.FAILED_FILTER.value
-        )
+        if candidate_classification == "PASSED_FILTER":
+            status = StrategyStatus.PASSED_BACKTEST.value
+        elif candidate_classification == "PASSED_WITH_WARNINGS":
+            status = StrategyStatus.PASSED_WITH_WARNINGS.value
+        else:
+            status = StrategyStatus.FAILED_FILTER.value
 
         # Equity curve — downsample to ≤120 points
         eq_points: list[dict] = []
@@ -261,9 +275,15 @@ class StrategyDiscoveryPipeline:
                 "oos":        period_results["oos"].to_dict()        if "oos"        in period_results else {},
             }),
             # Filter
-            "filter_passed":      int(filter_passed),
-            "rejection_reasons":  json.dumps(rejection_reasons),
-            "pass_reasons":       json.dumps(pass_reasons),
+            "filter_passed":          int(filter_passed),
+            "rejection_reasons":      json.dumps(rejection_reasons),
+            "pass_reasons":           json.dumps(pass_reasons),
+            "filter_failure_reasons": json.dumps(
+                [r.to_dict() for r in filter_diagnostics]
+            ),
+            "candidate_classification": candidate_classification,
+            "filter_warnings":        json.dumps(warning_reasons),
+            "has_warnings":           int(bool(warning_reasons)),
             # Ranking
             "ranking_score":  score.total,
             "score_breakdown": json.dumps(score.to_dict()),

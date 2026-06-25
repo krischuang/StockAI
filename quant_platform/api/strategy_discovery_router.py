@@ -18,6 +18,11 @@ from ..strategy_discovery.definitions import (
     UNIVERSES,
     StrategyStatus,
 )
+from ..strategy_discovery.filter_diagnostics import (
+    compute_rejection_summary,
+    get_closest_to_passing,
+    compute_relaxed_preview,
+)
 from ..strategy_discovery.pipeline import StrategyDiscoveryPipeline
 
 logger = logging.getLogger(__name__)
@@ -145,6 +150,42 @@ def update_status(candidate_id: str, status: str):
 def get_stats(run_id: str | None = None):
     """Summary stats for the latest (or specified) run."""
     return database.get_sd_stats(run_id=run_id)
+
+
+@router.get("/runs/{run_id}/filter-diagnostics")
+def get_run_filter_diagnostics(run_id: str):
+    """
+    Structured filter diagnostics for a discovery run.
+
+    Returns:
+      rejection_summary         — grouped failure counts + pass/fail totals
+      closest_to_passing        — top-10 failed candidates nearest to all thresholds
+      relaxed_threshold_preview — what-if pass counts under 5 relaxed scenarios
+      failure_reasons_by_candidate — per-candidate rule-level diagnostics
+    """
+    run_rows = database.get_sd_runs(limit=500)
+    if not any(r["id"] == run_id for r in run_rows):
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    candidates = database.get_strategy_candidates(
+        run_id=run_id, limit=10_000, exclude_dry_run=False
+    )
+
+    return {
+        "run_id":            run_id,
+        "rejection_summary": compute_rejection_summary(candidates),
+        "closest_to_passing": get_closest_to_passing(candidates, n=10),
+        "relaxed_threshold_preview": compute_relaxed_preview(candidates),
+        "failure_reasons_by_candidate": [
+            {
+                "candidate_id":          c["id"],
+                "name":                  c.get("name"),
+                "filter_failure_reasons": c.get("filter_failure_reasons") or [],
+            }
+            for c in candidates
+            if not c.get("filter_passed")
+        ],
+    }
 
 
 @router.get("/config")

@@ -8,13 +8,14 @@ from typing import Optional
 
 
 class StrategyStatus(str, Enum):
-    GENERATED = "GENERATED"
-    BACKTESTING = "BACKTESTING"
-    FAILED_FILTER = "FAILED_FILTER"
-    PASSED_BACKTEST = "PASSED_BACKTEST"
+    GENERATED               = "GENERATED"
+    BACKTESTING             = "BACKTESTING"
+    FAILED_FILTER           = "FAILED_FILTER"
+    PASSED_BACKTEST         = "PASSED_BACKTEST"
+    PASSED_WITH_WARNINGS    = "PASSED_WITH_WARNINGS"
     PAPER_TRADING_CANDIDATE = "PAPER_TRADING_CANDIDATE"
-    PAPER_TRADING = "PAPER_TRADING"
-    LIVE_READY = "LIVE_READY"
+    PAPER_TRADING           = "PAPER_TRADING"
+    LIVE_READY              = "LIVE_READY"
 
 
 class FactorType(str, Enum):
@@ -135,13 +136,21 @@ class PeriodResult:
 
 
 DEFAULT_FILTER_CONFIG: dict = {
-    "min_trades":        30,
-    "max_drawdown":      0.25,
-    "min_sharpe":        1.0,
-    "min_profit_factor": 1.2,
-    "min_oos_return":    0.0,
-    "min_stocks":        2,
-    "max_recent_3m_loss": -0.10,
+    # ── Hard-failure thresholds ─────────────────────────────────────────────────
+    "min_trades":                        30,
+    "max_drawdown":                      0.25,
+    "min_oos_sharpe":                    0.8,   # primary Sharpe gate (OOS period only)
+    "min_profit_factor":                 1.2,
+    "min_oos_return":                    0.0,
+    "min_stocks":                        2,
+    "max_recent_3m_loss":               -0.10,
+    "oos_sharpe_stability_ratio":        0.5,
+    # ── Optional hard failures (disabled by default) ────────────────────────────
+    "require_positive_full_period_sharpe": False,
+    "require_positive_train_sharpe":       False,
+    # ── Warning thresholds (never hard-fail; produce PASSED_WITH_WARNINGS) ──────
+    "min_full_period_sharpe_warning":    0.0,
+    "min_train_sharpe_warning":          0.0,
 }
 
 DEFAULT_RANKING_WEIGHTS: dict = {
