@@ -173,12 +173,31 @@ async def run_session_step(session_id: str):
         raise HTTPException(400, f"Session is {session['status']!r} — must be ACTIVE")
     try:
         result = await asyncio.to_thread(run_step, session_id)
-        return result
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:
         logger.exception("run_step failed for session %s", session_id)
         raise HTTPException(500, f"Step failed: {exc}")
+
+    # Market data unavailable — surface as 503 so the UI can display the error
+    if result.get("error"):
+        raise HTTPException(503, detail={
+            "error":          result["error"],
+            "detail":         result.get("detail", ""),
+            "session_id":     session_id,
+            "fetch_failures": result.get("fetch_failures", []),
+        })
+
+    # Already ran for this date — informational 409, not a failure
+    if result.get("already_ran"):
+        raise HTTPException(409, detail={
+            "already_ran": True,
+            "date":        result.get("date"),
+            "session_id":  session_id,
+            "equity":      result.get("equity"),
+        })
+
+    return result
 
 
 @router.post("/run-all")
@@ -186,13 +205,39 @@ async def run_all_sessions():
     """Run one simulation step for every ACTIVE session."""
     active = database.get_paper_sessions(status="ACTIVE")
     results = []
+    n_ok = n_error = n_skipped = 0
     for sess in active:
         try:
             res = await asyncio.to_thread(run_step, sess["id"])
-            results.append(res)
+            if res.get("error"):
+                results.append({**res, "outcome": "error"})
+                n_error += 1
+            elif res.get("already_ran"):
+                results.append({**res, "outcome": "skipped"})
+                n_skipped += 1
+            else:
+                results.append({**res, "outcome": "ok"})
+                n_ok += 1
         except Exception as exc:
-            results.append({"session_id": sess["id"], "error": str(exc)})
-    return {"stepped": len(results), "results": results}
+            results.append({"session_id": sess["id"], "error": str(exc), "outcome": "error"})
+            n_error += 1
+    return {
+        "stepped":  n_ok,
+        "skipped":  n_skipped,
+        "errors":   n_error,
+        "total":    len(results),
+        "results":  results,
+    }
+
+
+@router.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    """Delete a session and all its signals, orders, positions, trades, and equity data."""
+    session = database.get_paper_session(session_id)
+    if not session:
+        raise HTTPException(404, "Session not found")
+    database.delete_paper_session(session_id)
+    return {"session_id": session_id, "deleted": True}
 
 
 @router.get("/stats")

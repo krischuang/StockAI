@@ -737,3 +737,190 @@ class TestSafetyInvariants:
         })
         sig = database.get_paper_signals(sess["id"])[0]
         assert sig["session_id"] == sess["id"]
+
+
+# ── 7. run-step error handling and visibility ─────────────────────────────────
+
+class TestRunStepBehavior:
+    """Verify run-step error paths, idempotency, and last_step_at invariants."""
+
+    @pytest.fixture(autouse=True)
+    def client(self):
+        from fastapi.testclient import TestClient
+        from quant_platform.api.main import app
+        self._client = TestClient(app)
+
+    def _equity_point(self, session_id: str, date: str = "2024-06-17") -> dict:
+        return {
+            "id":            str(uuid.uuid4()),
+            "session_id":    session_id,
+            "date":          date,
+            "equity":        100_000.0,
+            "cash":          100_000.0,
+            "realized_pnl":  0.0,
+            "unrealized_pnl": 0.0,
+            "drawdown":      0.0,
+            "created_at":    f"{date}T00:00:00",
+        }
+
+    def test_market_data_failure_returns_503(self):
+        """When evaluate_signals yields sim_date=None, endpoint must return 503."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {}, None, ["AAPL", "MSFT"]),
+        ):
+            resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        assert "No market data" in detail["error"]
+        assert "fetch_failures" in detail
+
+    def test_market_data_failure_response_shape_matches_ui_contract(self):
+        """API error body contains the fields the frontend reads."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {}, None, ["AAPL"]),
+        ):
+            resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        # Frontend reads: body.detail.error and body.detail.detail
+        assert "error" in detail
+        assert "detail" in detail
+        assert "session_id" in detail
+        assert "fetch_failures" in detail
+
+    def test_market_data_failure_persists_last_error(self):
+        """A failed step must write a non-empty last_error to the session row."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {}, None, ["AAPL"]),
+        ):
+            self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        updated = database.get_paper_session(sess["id"])
+        assert updated.get("last_error", "") != ""
+
+    def test_already_ran_returns_409(self):
+        """Re-running the step for a date already in the equity curve returns 409."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        sim_date = "2024-06-17"
+        database.save_paper_equity_point(self._equity_point(sess["id"], sim_date))
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {}, sim_date, []),
+        ):
+            resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert detail["already_ran"] is True
+        assert detail["date"] == sim_date
+
+    def test_zero_signals_updates_last_step_at(self):
+        """A step that evaluates signals but finds none must still set last_step_at."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        assert sess["last_step_at"] is None
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {"AAPL": 100.0}, "2024-06-17", []),
+        ):
+            resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 200
+        assert resp.json()["signals"] == 0
+        updated = database.get_paper_session(sess["id"])
+        assert updated["last_step_at"] is not None
+
+    def test_success_clears_last_error(self):
+        """A successful step must clear any previous last_error on the session."""
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        # Pre-seed an error as if the previous step failed
+        database.update_paper_session(sess["id"], {"last_error": "previous failure"})
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {"AAPL": 100.0}, "2024-06-17", []),
+        ):
+            resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 200
+        updated = database.get_paper_session(sess["id"])
+        assert updated.get("last_error", "") == ""
+
+
+# ── 8. Delete endpoint and run-all ───────────────────────────────────────────
+
+class TestDeleteAndRunAll:
+    @pytest.fixture(autouse=True)
+    def client(self):
+        from fastapi.testclient import TestClient
+        from quant_platform.api.main import app
+        self._client = TestClient(app)
+
+    def test_delete_session_returns_200(self):
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        resp = self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
+        assert resp.status_code == 200
+        assert resp.json()["deleted"] is True
+
+    def test_delete_session_removes_from_db(self):
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
+        assert database.get_paper_session(sess["id"]) is None
+
+    def test_delete_session_cascades_equity_and_signals(self):
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        database.save_paper_equity_point({
+            "id": str(uuid.uuid4()), "session_id": sess["id"], "date": "2024-06-01",
+            "equity": 100_000.0, "cash": 100_000.0,
+            "realized_pnl": 0.0, "unrealized_pnl": 0.0, "drawdown": 0.0,
+            "created_at": "2024-06-01T00:00:00",
+        })
+        database.save_paper_signal({
+            "id": str(uuid.uuid4()), "session_id": sess["id"],
+            "strategy_candidate_id": c["id"], "symbol": "AAPL",
+            "signal_date": "2024-06-01", "signal_type": "BUY",
+            "signal_strength": 1.0, "created_at": "2024-06-01T00:00:00",
+        })
+        self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
+        assert database.get_paper_equity_by_date(sess["id"], "2024-06-01") is None
+        assert database.get_paper_signals(sess["id"]) == []
+
+    def test_delete_session_not_found(self):
+        resp = self._client.delete("/api/paper-trading/sessions/nonexistent-id")
+        assert resp.status_code == 404
+
+    def test_sessions_list_includes_candidate_name(self):
+        c = _make_candidate()
+        _make_session(c["id"])
+        resp = self._client.get("/api/paper-trading/sessions")
+        assert resp.status_code == 200
+        sessions = resp.json()
+        assert len(sessions) >= 1
+        # candidate_name comes from the LEFT JOIN with strategy_candidates
+        assert "candidate_name" in sessions[0]
+        assert sessions[0]["candidate_name"] == c["name"]
+
+    def test_run_all_returns_outcome_counts(self):
+        c = _make_candidate()
+        sess = _make_session(c["id"])
+        with patch(
+            "quant_platform.paper_trading.session_runner.evaluate_signals",
+            return_value=([], {"AAPL": 100.0}, "2024-06-17", []),
+        ):
+            resp = self._client.post("/api/paper-trading/run-all")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "stepped" in body
+        assert "skipped" in body
+        assert "errors"  in body
+        assert "total"   in body
+        assert body["total"] >= 1

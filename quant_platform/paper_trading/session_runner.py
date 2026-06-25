@@ -48,19 +48,36 @@ def run_step(session_id: str) -> dict:
     if not candidate:
         raise ValueError(f"Candidate {session['strategy_candidate_id']!r} not found")
 
-    config         = json.loads(session.get("config") or "{}")
+    config_raw     = session.get("config") or {}
+    config         = config_raw if isinstance(config_raw, dict) else json.loads(config_raw)
     open_positions = database.get_paper_positions(session_id, status="OPEN")
 
     # ── 1. Evaluate signals ───────────────────────────────────────────────────
     try:
-        signals, current_prices, sim_date = evaluate_signals(candidate, open_positions)
+        signals, current_prices, sim_date, fetch_failures = evaluate_signals(candidate, open_positions)
     except Exception:
         logger.exception("[session %s] signal evaluation failed", session_id)
-        signals, current_prices, sim_date = [], {}, None
+        signals, current_prices, sim_date, fetch_failures = [], {}, None, []
 
     if sim_date is None:
-        return {"session_id": session_id, "date": None,
-                "error": "No market data available", "signals": 0, "orders": 0}
+        if fetch_failures:
+            detail = (
+                f"{len(fetch_failures)} symbol(s) failed to fetch market data: "
+                f"{', '.join(fetch_failures[:5])}"
+                + (" …" if len(fetch_failures) > 5 else "")
+            )
+        else:
+            detail = "Market data evaluation failed — check server logs for details"
+        database.update_paper_session(session_id, {"last_error": detail, "updated_at": _now()})
+        return {
+            "session_id":    session_id,
+            "date":          None,
+            "error":         "No market data available",
+            "detail":        detail,
+            "fetch_failures": fetch_failures,
+            "signals":       0,
+            "orders":        0,
+        }
 
     # ── 2. Idempotency check ──────────────────────────────────────────────────
     if database.get_paper_equity_by_date(session_id, sim_date):
@@ -214,6 +231,7 @@ def run_step(session_id: str) -> dict:
         "total_trades":    len(all_trades),
         "degradation":     degradation,
         "last_step_at":    _now(),
+        "last_error":      "",
         "updated_at":      _now(),
     })
 

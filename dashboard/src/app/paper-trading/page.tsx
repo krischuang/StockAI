@@ -10,6 +10,8 @@ const API = 'http://localhost:8000'
 interface PaperSession {
   id: string
   strategy_candidate_id: string
+  candidate_name: string | null
+  candidate_universe: string | null
   status: string
   started_at: string
   ended_at: string | null
@@ -28,7 +30,13 @@ interface PaperSession {
   avg_holding_days: number
   degradation: 'OK' | 'WATCH' | 'DEGRADED'
   last_step_at: string | null
+  last_error: string
   notes: string | null
+}
+
+interface StepMessage {
+  type: 'error' | 'info' | 'ok'
+  text: string
 }
 
 interface Candidate {
@@ -282,6 +290,13 @@ function SessionDetail({ detail, onRunStep }: {
 
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-lg p-4 space-y-5">
+      {/* Last step error — shown when the most recent step failed */}
+      {session.last_error && (
+        <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-xs text-red-300">
+          <span className="font-semibold">Last step error:</span> {session.last_error}
+        </div>
+      )}
+
       {/* Actions */}
       <div className="flex items-center gap-2">
         {session.status === 'ACTIVE' && (
@@ -302,6 +317,14 @@ function SessionDetail({ detail, onRunStep }: {
           </div>
         )}
       </div>
+
+      {/* Strategy name / universe breadcrumb */}
+      {(candidate?.name || candidate?.universe) && (
+        <div className="text-xs text-gray-400">
+          <span className="font-medium text-gray-200">{candidate.name}</span>
+          {candidate.universe && <span className="text-gray-600"> · {candidate.universe}</span>}
+        </div>
+      )}
 
       {/* Metrics comparison */}
       <div className="grid grid-cols-2 gap-4">
@@ -614,7 +637,11 @@ function PaperTradingPageInner() {
   const [expanded,   setExpanded]   = useState<string | null>(null)
   const [showModal,  setShowModal]  = useState(!!preselectedId)
   const [loading,    setLoading]    = useState(false)
-  const [stepLoading, setStepLoading] = useState<string | null>(null)
+  const [stepLoading, setStepLoading]     = useState<string | null>(null)
+  const [stepMessages, setStepMessages]   = useState<Record<string, StepMessage>>({})
+  const [runAllLoading, setRunAllLoading] = useState(false)
+  const [runAllMsg, setRunAllMsg]         = useState<string | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
   const fetchAll = useCallback(async () => {
     try {
@@ -656,10 +683,43 @@ function PaperTradingPageInner() {
   const runStep = async (sessionId: string) => {
     setStepLoading(sessionId)
     try {
-      await fetch(`${API}/api/paper-trading/sessions/${sessionId}/run-step`, { method: 'POST' })
-      await fetchAll()
-      if (expanded === sessionId) await fetchDetail(sessionId)
-    } finally { setStepLoading(null) }
+      const res = await fetch(
+        `${API}/api/paper-trading/sessions/${sessionId}/run-step`,
+        { method: 'POST' },
+      )
+      const body = await res.json().catch(() => null)
+
+      if (res.status === 409) {
+        // Already ran for this date — informational
+        const date = body?.detail?.date ?? 'today'
+        setStepMessages(prev => ({
+          ...prev,
+          [sessionId]: { type: 'info', text: `Already ran for ${date} — no duplicate step needed` },
+        }))
+      } else if (!res.ok) {
+        // Hard failure — show the error and refresh so last_error appears in the row
+        const detail = body?.detail
+        const msg = (typeof detail === 'object' && detail?.error)
+          ? detail.error + (detail.detail ? ` — ${detail.detail}` : '')
+          : (typeof detail === 'string' ? detail : `Step failed (HTTP ${res.status})`)
+        setStepMessages(prev => ({ ...prev, [sessionId]: { type: 'error', text: msg } }))
+        await fetchAll()
+        if (expanded === sessionId) await fetchDetail(sessionId)
+      } else {
+        // Success — clear any previous error and show what happened
+        const signals = body?.signals ?? 0
+        const trades  = body?.trades  ?? 0
+        const date    = body?.date    ?? '?'
+        const msg = signals === 0
+          ? `Step complete (${date}) — 0 signals, watching market`
+          : `Step complete (${date}) — ${signals} signal${signals !== 1 ? 's' : ''}, ${trades} trade${trades !== 1 ? 's' : ''}`
+        setStepMessages(prev => ({ ...prev, [sessionId]: { type: 'ok', text: msg } }))
+        await fetchAll()
+        if (expanded === sessionId) await fetchDetail(sessionId)
+      }
+    } finally {
+      setStepLoading(null)
+    }
   }
 
   const updateStatus = async (sessionId: string, status: string) => {
@@ -668,6 +728,34 @@ function PaperTradingPageInner() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
     })
+    await fetchAll()
+  }
+
+  const runAll = async () => {
+    setRunAllLoading(true)
+    setRunAllMsg(null)
+    try {
+      const res  = await fetch(`${API}/api/paper-trading/run-all`, { method: 'POST' })
+      const body = await res.json().catch(() => null)
+      if (body) {
+        const { stepped = 0, skipped = 0, errors = 0, total = 0 } = body
+        const parts = []
+        if (stepped)  parts.push(`${stepped} stepped`)
+        if (skipped)  parts.push(`${skipped} already ran`)
+        if (errors)   parts.push(`${errors} error${errors !== 1 ? 's' : ''}`)
+        setRunAllMsg(total === 0 ? 'No active sessions' : parts.join(' · '))
+      }
+      await fetchAll()
+    } finally {
+      setRunAllLoading(false)
+    }
+  }
+
+  const deleteSession = async (sessionId: string) => {
+    await fetch(`${API}/api/paper-trading/sessions/${sessionId}`, { method: 'DELETE' })
+    if (expanded === sessionId) { setExpanded(null); setDetail(null) }
+    setStepMessages(prev => { const n = {...prev}; delete n[sessionId]; return n })
+    setConfirmDelete(null)
     await fetchAll()
   }
 
@@ -694,10 +782,24 @@ function PaperTradingPageInner() {
             Forward simulation of strategy candidates — no broker execution
           </p>
         </div>
-        <button onClick={() => setShowModal(true)} disabled={loading}
-          className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg px-4 py-2 text-sm font-medium">
-          + New Session
-        </button>
+        <div className="flex items-center gap-2">
+          {runAllMsg && (
+            <span className="text-xs text-gray-400 bg-gray-900 border border-gray-700 rounded px-3 py-2">
+              {runAllMsg}
+            </span>
+          )}
+          <button
+            onClick={runAll}
+            disabled={runAllLoading || sessions.filter(s => s.status === 'ACTIVE').length === 0}
+            className="bg-gray-800 hover:bg-gray-700 disabled:opacity-40 text-gray-300 rounded-lg px-4 py-2 text-sm font-medium border border-gray-700"
+          >
+            {runAllLoading ? '…' : '▷▷ Run All Active'}
+          </button>
+          <button onClick={() => setShowModal(true)} disabled={loading}
+            className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg px-4 py-2 text-sm font-medium">
+            + New Session
+          </button>
+        </div>
       </div>
 
       {/* Stats bar */}
@@ -757,10 +859,15 @@ function PaperTradingPageInner() {
                 >
                   <div className="self-center min-w-0">
                     <div className="text-white text-xs font-medium truncate">
-                      {/* Strategy name fetched lazily via detail */}
-                      Session {s.id.slice(0, 8)}…
+                      {s.candidate_name ?? `Session ${s.id.slice(0, 8)}…`}
                     </div>
-                    <div className="text-gray-500 text-xs">{fmtDate(s.started_at)}</div>
+                    <div className="text-gray-500 text-xs truncate">
+                      {[
+                        s.candidate_universe,
+                        fmtDate(s.started_at),
+                        s.notes || null,
+                      ].filter(Boolean).join(' · ')}
+                    </div>
                   </div>
 
                   <div className="self-center"><StatusBadge status={s.status} /></div>
@@ -793,8 +900,12 @@ function PaperTradingPageInner() {
 
                   <div className="self-center"><DegradationBadge d={s.degradation} /></div>
 
-                  <div className="text-right self-center text-xs text-gray-500">
-                    {fmtDate(s.last_step_at)}
+                  <div className="text-right self-center text-xs">
+                    {s.last_error ? (
+                      <span className="text-red-400" title={s.last_error}>⚠ Error</span>
+                    ) : (
+                      <span className="text-gray-500">{fmtDate(s.last_step_at)}</span>
+                    )}
                   </div>
 
                   <div className="self-center flex justify-end gap-1" onClick={e => e.stopPropagation()}>
@@ -825,8 +936,42 @@ function PaperTradingPageInner() {
                         ✓
                       </button>
                     )}
+                    {confirmDelete === s.id ? (
+                      <>
+                        <button
+                          onClick={() => deleteSession(s.id)}
+                          className="px-2 py-0.5 bg-red-700 hover:bg-red-600 text-white rounded text-xs"
+                        >✓</button>
+                        <button
+                          onClick={() => setConfirmDelete(null)}
+                          className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-xs"
+                        >✕</button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmDelete(s.id)}
+                        className="px-2 py-0.5 bg-red-900/40 hover:bg-red-900/70 text-red-400 rounded text-xs"
+                      >🗑</button>
+                    )}
                   </div>
                 </div>
+
+                {stepMessages[s.id] && (
+                  <div className={`mx-3 mb-1 px-3 py-1.5 rounded text-xs flex items-center gap-2 ${
+                    stepMessages[s.id].type === 'error'
+                      ? 'bg-red-900/40 text-red-300 border border-red-800'
+                      : stepMessages[s.id].type === 'info'
+                        ? 'bg-blue-900/40 text-blue-300 border border-blue-800'
+                        : 'bg-emerald-900/30 text-emerald-300 border border-emerald-800'
+                  }`}>
+                    <span>{stepMessages[s.id].type === 'error' ? '✕' : stepMessages[s.id].type === 'info' ? 'ℹ' : '✓'}</span>
+                    <span>{stepMessages[s.id].text}</span>
+                    <button
+                      onClick={e => { e.stopPropagation(); setStepMessages(prev => { const n = {...prev}; delete n[s.id]; return n }) }}
+                      className="ml-auto text-gray-500 hover:text-gray-300"
+                    >×</button>
+                  </div>
+                )}
 
                 {isOpen && detail?.session.id === s.id && (
                   <div className="mx-2 mb-2">

@@ -36,22 +36,37 @@ def _fetch(symbol: str, lookback_days: int = 500) -> pd.DataFrame | None:
     start = (datetime.utcnow() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     try:
         raw = yf.download(symbol, start=start, progress=False, auto_adjust=True)
-        if raw is None or raw.empty or len(raw) < 30:
+        if raw is None or raw.empty:
+            logger.warning(
+                "yfinance: symbol=%s start=%s interval=1d rows=0 — empty response "
+                "(non-US symbols may need a suffix, e.g. 'BHP.AX' for ASX)",
+                symbol, start,
+            )
             return None
         # Flatten MultiIndex if present
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = [c[0] for c in raw.columns]
+        n_rows = len(raw)
+        if n_rows < 30:
+            logger.warning(
+                "yfinance: symbol=%s start=%s interval=1d rows=%d — need ≥ 30 rows",
+                symbol, start, n_rows,
+            )
+            return None
         _OHLCV_CACHE[symbol] = (raw, today)
         return raw
     except Exception as exc:
-        logger.warning("yfinance download failed for %s: %s", symbol, exc)
+        logger.warning(
+            "yfinance: symbol=%s start=%s interval=1d rows=0 error=%s",
+            symbol, start, exc,
+        )
         return None
 
 
 def evaluate_signals(
     candidate: dict,
     open_positions: list[dict],
-) -> tuple[list[dict], dict[str, float], str | None]:
+) -> tuple[list[dict], dict[str, float], str | None, list[str]]:
     """
     Evaluate entry/exit signals for all symbols in the candidate's universe.
 
@@ -60,6 +75,7 @@ def evaluate_signals(
     signals        : list of signal dicts (BUY or SELL)
     current_prices : symbol → latest close price (for unrealised PnL update)
     sim_date       : last available trading date string (YYYY-MM-DD), or None
+    fetch_failures : symbols for which market data could not be downloaded
     """
     rules_raw = candidate.get("rules") or {}
     if isinstance(rules_raw, str):
@@ -84,10 +100,12 @@ def evaluate_signals(
     signals:        list[dict]       = []
     current_prices: dict[str, float] = {}
     sim_date: str | None             = None
+    fetch_failures: list[str]        = []
 
     for sym in symbols:
         ohlcv = _fetch(sym)
         if ohlcv is None or len(ohlcv) < 30:
+            fetch_failures.append(sym)
             continue
 
         bar_date  = ohlcv.index[-1].strftime("%Y-%m-%d")
@@ -165,4 +183,10 @@ def evaluate_signals(
             except Exception as exc:
                 logger.warning("[%s] entry rule error: %s", sym, exc)
 
-    return signals, current_prices, sim_date
+    if sim_date is None and fetch_failures:
+        logger.warning(
+            "[evaluate_signals] all %d symbol(s) failed to fetch market data: %s",
+            len(fetch_failures), ", ".join(fetch_failures[:10]),
+        )
+
+    return signals, current_prices, sim_date, fetch_failures
