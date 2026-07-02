@@ -64,14 +64,20 @@ class StrategyLifecycleState(StrEnum):
 _TERMINAL = frozenset({StrategyLifecycleState.ARCHIVED})
 
 # Valid transitions map
+#
+# NOTE (Phase 4.7 follow-up): SHADOW <-> WATCHLIST/DEGRADED edges were added so
+# the shadow_decay_check pipeline step can flag a materially-degraded shadow
+# session before it ever reaches live-readiness evaluation, and recover back
+# into SHADOW once performance normalizes — mirroring the existing
+# ACTIVE <-> WATCHLIST/DEGRADED pattern. No existing edges were removed.
 _TRANSITIONS: dict[StrategyLifecycleState, set[StrategyLifecycleState]] = {
     StrategyLifecycleState.CANDIDATE:  {StrategyLifecycleState.VALIDATING, StrategyLifecycleState.RETIRED},
     StrategyLifecycleState.VALIDATING: {StrategyLifecycleState.PAPER, StrategyLifecycleState.RETIRED},
     StrategyLifecycleState.PAPER:      {StrategyLifecycleState.SHADOW, StrategyLifecycleState.RETIRED, StrategyLifecycleState.VALIDATING},
-    StrategyLifecycleState.SHADOW:     {StrategyLifecycleState.ACTIVE, StrategyLifecycleState.PAPER, StrategyLifecycleState.RETIRED},
+    StrategyLifecycleState.SHADOW:     {StrategyLifecycleState.ACTIVE, StrategyLifecycleState.PAPER, StrategyLifecycleState.RETIRED, StrategyLifecycleState.WATCHLIST, StrategyLifecycleState.DEGRADED},
     StrategyLifecycleState.ACTIVE:     {StrategyLifecycleState.WATCHLIST, StrategyLifecycleState.DEGRADED, StrategyLifecycleState.PAUSED, StrategyLifecycleState.RETIRED},
-    StrategyLifecycleState.WATCHLIST:  {StrategyLifecycleState.ACTIVE, StrategyLifecycleState.DEGRADED, StrategyLifecycleState.PAUSED},
-    StrategyLifecycleState.DEGRADED:   {StrategyLifecycleState.PAUSED, StrategyLifecycleState.RETIRED, StrategyLifecycleState.WATCHLIST},
+    StrategyLifecycleState.WATCHLIST:  {StrategyLifecycleState.ACTIVE, StrategyLifecycleState.DEGRADED, StrategyLifecycleState.PAUSED, StrategyLifecycleState.SHADOW},
+    StrategyLifecycleState.DEGRADED:   {StrategyLifecycleState.PAUSED, StrategyLifecycleState.RETIRED, StrategyLifecycleState.WATCHLIST, StrategyLifecycleState.SHADOW},
     StrategyLifecycleState.PAUSED:     {StrategyLifecycleState.ACTIVE, StrategyLifecycleState.RETIRED},
     StrategyLifecycleState.RETIRED:    {StrategyLifecycleState.ARCHIVED},
     StrategyLifecycleState.ARCHIVED:   set(),

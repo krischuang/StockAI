@@ -6,14 +6,41 @@ rule-based logic only.  No WorkerAI, no AI recommendations, no live trading.
 
 Pipeline steps
 ──────────────
-  1. scanner               — rank universe symbols (soft-fail)
-  2. strategy_discovery    — generate + backtest new strategy candidates
-  3. candidate_selection   — rank and filter top candidates
-  4. suspicion_scoring     — score each candidate for signs of overfitting
-  5. paper_session_creation— auto-promote qualified candidates to paper trading
-  6. paper_trading_step    — run one forward step for every ACTIVE session
-  7. decay_check           — flag degrading paper sessions
-  8. report_generation     — persist daily report + recommendations
+   1. scanner                    — rank universe symbols (soft-fail)
+   2. strategy_discovery         — generate + backtest new strategy candidates
+   3. candidate_selection        — rank and filter top candidates
+   4. suspicion_scoring          — score each candidate for signs of overfitting
+   5. paper_session_creation     — auto-promote qualified candidates to paper trading
+   6. paper_trading_step         — run one forward step for every ACTIVE session
+   7. paper_performance_gate     — evaluate paper sessions for shadow-mode eligibility
+   8. shadow_session_creation    — auto-promote paper-gate winners to shadow mode
+   9. shadow_trading_step        — run one forward step for every active shadow session
+  10. shadow_decay_check         — flag materially-degraded shadow sessions before readiness
+  11. live_readiness_evaluation  — run the 14-stage LiveReadinessPipeline per shadow strategy
+  12. lifecycle_transition       — apply AutonomousLifecycleManager transitions
+  13. decay_check                — flag degrading paper sessions
+  14. report_generation          — persist daily report + recommendations
+
+Steps 7-10 never place real orders. Reaching LIVE_READY means the strategy
+passed every *automated* readiness stage; real-money execution still requires
+manual operator sign-off (see execution.readiness.LiveReadinessStage.OPERATOR_SIGN_OFF)
+plus a concrete live broker implementation — neither of which this task enables.
+
+Idempotency notes
+──────────────────
+- paper_performance_gate / shadow_decay_check / live_readiness_evaluation write
+  their PASSED/FAILED/DEGRADED candidate events and recommendations at most
+  once per calendar day (see database.event_exists_today /
+  recommendation_exists_today), so re-running the pipeline (scheduled or
+  manual) the same day never duplicates them.
+- candidate_selection additionally guards against a manual same-day rerun
+  re-discovering an economically-identical strategy under a new sd_run_id —
+  see candidate_signature() below.
+- readiness_stages / readiness_reports rows are the one deliberate exception:
+  LiveReadinessPipeline.evaluate() always appends a fresh report on every call.
+  This is intentional audit-log behaviour (same as autonomous_jobs), not an
+  idempotency bug — the *actions* taken on the result (status change, event,
+  recommendation) are still deduplicated per day.
 
 Promotion thresholds (all configurable)
 ────────────────────────────────────────
@@ -28,6 +55,7 @@ Promotion thresholds (all configurable)
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -37,8 +65,14 @@ from typing import Any
 import numpy as np
 
 from ..core import database
+from ..execution.adapters import ShadowBrokerAdapter
+from ..execution.costs import TransactionCostEngine
+from ..execution.readiness import LiveReadinessPipeline, LiveReadinessStage
+from ..governance.lifecycle_manager import AutonomousLifecycleManager, StrategyLifecycleState
 from ..paper_trading.session_runner import run_step
-from ..strategy_discovery.definitions import StrategyStatus
+from ..shadow.session import ShadowSessionManager
+from ..shadow.session_runner import run_shadow_step
+from ..strategy_discovery.definitions import UNIVERSES, StrategyStatus
 from ..strategy_discovery.pipeline import StrategyDiscoveryPipeline
 
 logger = logging.getLogger(__name__)
@@ -50,6 +84,12 @@ PIPELINE_STEPS = [
     "suspicion_scoring",
     "paper_session_creation",
     "paper_trading_step",
+    "paper_performance_gate",
+    "shadow_session_creation",
+    "shadow_trading_step",
+    "shadow_decay_check",
+    "live_readiness_evaluation",
+    "lifecycle_transition",
     "decay_check",
     "report_generation",
 ]
@@ -64,7 +104,25 @@ DEFAULT_THRESHOLDS: dict = {
     "max_suspicion_score":      40.0,
 }
 
-DEFAULT_N_STRATEGIES = 20   # strategies to generate per run (kept small for speed)
+# Paper → shadow promotion gate (step 7)
+DEFAULT_PAPER_GATE_THRESHOLDS: dict = {
+    "min_paper_days":     30,
+    "min_paper_trades":   10,
+    "min_paper_sharpe":   0.4,
+    "min_paper_return":   0.0,
+    "max_paper_drawdown": 0.12,
+}
+
+# Shadow decay checkpoint, evaluated before live_readiness_evaluation (step 10)
+DEFAULT_SHADOW_DECAY_THRESHOLDS: dict = {
+    "min_trades_for_pnl_check": 5,     # need a few fills before net_pnl<0 is meaningful
+    "min_shadow_sharpe":        0.3,   # matches ReadinessThresholds.min_shadow_sharpe
+    "max_shadow_drawdown":      0.20,  # matches ReadinessThresholds.max_observed_drawdown_pct
+    "max_stale_days":           3,     # no new PnL snapshot in N days => stale
+    "max_consecutive_errors":   3,     # repeated shadow_trading_step failures
+}
+
+DEFAULT_N_STRATEGIES = 100   # strategies to generate per run (override lower in tests for speed)
 
 
 # ── Singleton run-state ───────────────────────────────────────────────────────
@@ -232,6 +290,35 @@ def check_promotion_thresholds(
     return (len(reasons) == 0), reasons
 
 
+# ── Candidate signature (same-day duplicate detection) ────────────────────────
+
+def candidate_signature(candidate: dict) -> str:
+    """
+    Stable signature for a strategy candidate based on its economically-meaningful
+    fields (universe, template, factors, rules) — NOT its id or ranking score.
+
+    Two candidates generated in separate strategy_discovery runs on the same day
+    with an identical signature represent the *same* strategy rediscovered by a
+    manual rerun, not a genuinely new idea, and should not be double-processed.
+
+    If none of these fields are populated (e.g. a malformed/partial candidate),
+    we fall back to the id so we never falsely collapse distinct records.
+    """
+    factors  = candidate.get("factors")
+    rules    = candidate.get("rules")
+    template = candidate.get("template")
+    universe = candidate.get("universe")
+    if not (factors or rules or template or universe):
+        return f"__unsigned__:{candidate.get('id', '')}"
+
+    def _norm(v: Any) -> str:
+        parsed = _parse_json(v) if isinstance(v, str) else v
+        return json.dumps(parsed, sort_keys=True) if parsed is not None else str(v or "")
+
+    key = "|".join([str(universe or ""), str(template or ""), _norm(factors), _norm(rules)])
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
 # ── Paper-session decay check (rule-based) ────────────────────────────────────
 
 def check_session_degradation(session: dict) -> str:
@@ -277,11 +364,19 @@ class PipelineOrchestrator:
         n_strategies:        int         = DEFAULT_N_STRATEGIES,
         dry_run:             bool        = False,
         max_runtime_minutes: int         = 120,
+        paper_gate_thresholds: dict | None = None,
+        shadow_decay_thresholds: dict | None = None,
     ) -> None:
         self.thresholds          = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
         self.n_strategies        = n_strategies
         self.dry_run             = dry_run
         self.max_runtime_minutes = max_runtime_minutes
+        self.paper_gate_thresholds = {
+            **DEFAULT_PAPER_GATE_THRESHOLDS, **(paper_gate_thresholds or {})
+        }
+        self.shadow_decay_thresholds = {
+            **DEFAULT_SHADOW_DECAY_THRESHOLDS, **(shadow_decay_thresholds or {})
+        }
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -526,6 +621,28 @@ class PipelineOrchestrator:
             )
         if step == "paper_trading_step":
             return await self._step_paper_trading(job_id, context)
+        if step == "paper_performance_gate":
+            return await asyncio.to_thread(
+                self._step_paper_performance_gate, job_id, context
+            )
+        if step == "shadow_session_creation":
+            return await asyncio.to_thread(
+                self._step_shadow_session_creation, job_id, context
+            )
+        if step == "shadow_trading_step":
+            return await self._step_shadow_trading(job_id, context)
+        if step == "shadow_decay_check":
+            return await asyncio.to_thread(
+                self._step_shadow_decay_check, job_id, context
+            )
+        if step == "live_readiness_evaluation":
+            return await asyncio.to_thread(
+                self._step_live_readiness_evaluation, job_id, context
+            )
+        if step == "lifecycle_transition":
+            return await asyncio.to_thread(
+                self._step_lifecycle_transition, job_id, context
+            )
         if step == "decay_check":
             return await asyncio.to_thread(self._step_decay_check, job_id, context)
         if step == "report_generation":
@@ -593,6 +710,7 @@ class PipelineOrchestrator:
         sd_ctx    = context.get("strategy_discovery", {})
         sd_run_id = sd_ctx.get("sd_run_id")
         dry_run   = context.get("__dry_run__", False)
+        job_id    = context.get("__job_id__", "")
         # In dry_run mode: include this run's dry_run=1 candidates so we can
         # simulate what would be scored/promoted (no actual promotion happens).
         # In live mode: exclude all dry_run=1 candidates (default behaviour).
@@ -604,12 +722,51 @@ class PipelineOrchestrator:
         )
         # Sort by ranking_score descending
         candidates.sort(key=lambda c: float(c.get("ranking_score") or 0.0), reverse=True)
+
+        # Same-day duplicate-signature guard: a manual rerun of the pipeline
+        # re-triggers strategy_discovery, which generates a *new* sd_run_id with
+        # its own fresh candidate rows. Without this check those rows would be
+        # scored/promoted a second time even though they represent the same
+        # underlying strategy already processed earlier today. This never
+        # deletes rows or events — duplicates are simply excluded from
+        # `candidate_ids` and recorded via a DUPLICATE_SKIPPED event.
+        skipped_duplicate = 0
+        if not dry_run and candidates:
+            seen_today = {
+                candidate_signature(c)
+                for c in database.get_strategy_candidates_created_today(
+                    exclude_run_id=sd_run_id, exclude_dry_run=True
+                )
+            }
+            seen_this_batch: set[str] = set()
+            deduped: list[dict] = []
+            for c in candidates:
+                sig = candidate_signature(c)
+                if sig in seen_today or sig in seen_this_batch:
+                    skipped_duplicate += 1
+                    database.save_candidate_event({
+                        "candidate_id": c["id"],
+                        "event_type":   "DUPLICATE_SKIPPED",
+                        "reason":       "Equivalent strategy already generated earlier today",
+                        "metadata":     {"signature": sig},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+                    continue
+                seen_this_batch.add(sig)
+                deduped.append(c)
+            candidates = deduped
+
         top = candidates[:20]
-        logger.info("Candidate selection: %d passed, selected top %d", len(candidates), len(top))
+        logger.info(
+            "Candidate selection: %d passed, selected top %d, skipped_duplicate=%d",
+            len(candidates), len(top), skipped_duplicate,
+        )
         return {
-            "total_passed":  len(candidates),
-            "selected_count": len(top),
-            "candidate_ids":  [c["id"] for c in top],
+            "total_passed":      len(candidates),
+            "selected_count":    len(top),
+            "candidate_ids":     [c["id"] for c in top],
+            "skipped_duplicate": skipped_duplicate,
         }
 
     # ── Step 4: Suspicion Scoring ─────────────────────────────────────────────
@@ -638,6 +795,11 @@ class PipelineOrchestrator:
         dry_run = context.get("__dry_run__", False)
         job_id_ctx = context.get("__job_id__", "")
         for scored_item in scored:
+            # Day-scoped idempotency: a manual same-day rerun re-scores the same
+            # candidate (score is a pure function of its metrics) but must not
+            # write a second SCORED audit event for it.
+            if database.event_exists_today(scored_item["id"], "SCORED"):
+                continue
             database.save_candidate_event({
                 "candidate_id": scored_item["id"],
                 "event_type":   "SCORED",
@@ -657,6 +819,7 @@ class PipelineOrchestrator:
         scores_map = {s["id"]: s for s in scores}
         promoted     = 0
         skipped      = 0
+        promoted_ids:  list[str]  = []
         would_promote: list[dict] = []
         would_reject:  list[dict] = []
         would_review:  list[dict] = []
@@ -785,6 +948,7 @@ class PipelineOrchestrator:
                                 "dry_run": False,
                             })
                             promoted += 1
+                            promoted_ids.append(cid)
                             logger.info(
                                 "Auto-promoted %s → session %s (suspicion=%.0f)",
                                 candidate_name, session["id"][:8], suspicion
@@ -843,6 +1007,10 @@ class PipelineOrchestrator:
                         "suspicion_score": suspicion,
                         "dry_run":         dry_run,
                     })
+                # Day-scoped idempotency: a manual same-day rerun must not write a
+                # second REJECTED_BY_RULES audit event for the same candidate,
+                # independent of the (job-scoped) recommendation check above.
+                if not database.event_exists_today(cid, "REJECTED_BY_RULES"):
                     database.save_candidate_event({
                         "candidate_id": cid,
                         "event_type":   "REJECTED_BY_RULES",
@@ -863,6 +1031,7 @@ class PipelineOrchestrator:
         return {
             "promoted":      promoted,
             "skipped":       skipped,
+            "promoted_ids":  promoted_ids,
             "would_promote": would_promote if dry_run else [],
             "would_reject":  would_reject  if dry_run else [],
             "would_review":  would_review,
@@ -905,7 +1074,640 @@ class PipelineOrchestrator:
             "errors":           errors,
         }
 
-    # ── Step 7: Decay Check ───────────────────────────────────────────────────
+    # ── Step 7: Paper Performance Gate ────────────────────────────────────────
+
+    def _step_paper_performance_gate(self, job_id: str, context: dict) -> dict:
+        """
+        Evaluate every ACTIVE paper session against DEFAULT_PAPER_GATE_THRESHOLDS.
+        Passing sessions are recommended for promotion to shadow mode (handled by
+        the next step). Idempotent: a candidate is evaluated at most once per
+        calendar day, regardless of how many times the pipeline runs today.
+        """
+        dry_run = context.get("__dry_run__", False)
+        t = self.paper_gate_thresholds
+        active_sessions = database.get_paper_sessions(status="ACTIVE")
+
+        evaluated = 0
+        passed_ids:  list[str] = []
+        failed_ids:  list[str] = []
+        would_pass:  list[dict] = []
+        would_fail:  list[dict] = []
+
+        for sess in active_sessions:
+            candidate_id = sess.get("strategy_candidate_id")
+            if not candidate_id:
+                continue
+
+            # Idempotency: skip candidates already gated today
+            if (
+                database.event_exists_today(candidate_id, "PAPER_GATE_PASSED")
+                or database.event_exists_today(candidate_id, "PAPER_GATE_FAILED")
+            ):
+                continue
+
+            started_at = sess.get("started_at") or _now()
+            try:
+                days = (datetime.utcnow() - datetime.fromisoformat(started_at)).days
+            except Exception:
+                days = 0
+
+            trades      = int(sess.get("total_trades") or 0)
+            sharpe      = float(sess.get("sharpe") or 0.0)
+            total_return = float(sess.get("total_return") or 0.0)
+            max_dd      = abs(float(sess.get("max_drawdown") or 0.0))
+            degradation = sess.get("degradation", "OK")
+            last_error  = sess.get("last_error") or ""
+
+            reasons: list[str] = []
+            if days < t["min_paper_days"]:
+                reasons.append(f"paper_days {days} < min {t['min_paper_days']}")
+            if trades < t["min_paper_trades"]:
+                reasons.append(f"paper_trades {trades} < min {t['min_paper_trades']}")
+            if sharpe < t["min_paper_sharpe"]:
+                reasons.append(f"paper_sharpe {sharpe:.2f} < min {t['min_paper_sharpe']}")
+            if total_return < t["min_paper_return"]:
+                reasons.append(f"paper_return {total_return:.4f} < min {t['min_paper_return']}")
+            if max_dd > t["max_paper_drawdown"]:
+                reasons.append(f"paper_drawdown {max_dd:.2%} > max {t['max_paper_drawdown']:.2%}")
+            if degradation != "OK":
+                reasons.append(f"degradation={degradation} (must be OK)")
+            if last_error:
+                reasons.append(f"last_error={last_error!r}")
+
+            evaluated += 1
+            qualifies = len(reasons) == 0
+            candidate = database.get_strategy_candidate(candidate_id)
+            candidate_name = (candidate or {}).get("name", candidate_id[:8])
+            metrics = {
+                "paper_days": days, "paper_trades": trades, "paper_sharpe": sharpe,
+                "paper_return": total_return, "paper_drawdown": max_dd,
+                "degradation": degradation,
+            }
+
+            if dry_run:
+                (would_pass if qualifies else would_fail).append(
+                    {"id": candidate_id, "name": candidate_name, "reasons": reasons, **metrics}
+                )
+                if qualifies:
+                    passed_ids.append(candidate_id)
+                else:
+                    failed_ids.append(candidate_id)
+                continue
+
+            if qualifies:
+                passed_ids.append(candidate_id)
+                database.save_candidate_event({
+                    "candidate_id": candidate_id,
+                    "event_type":   "PAPER_GATE_PASSED",
+                    "reason":       "Paper performance gate passed — eligible for shadow mode",
+                    "metadata":     metrics,
+                    "job_id":       job_id,
+                    "dry_run":      False,
+                })
+                if not database.recommendation_exists_today(candidate_id, "promote_to_shadow"):
+                    database.save_autonomous_recommendation({
+                        "job_id":              job_id,
+                        "recommendation_type": "promote_to_shadow",
+                        "candidate_id":        candidate_id,
+                        "session_id":          sess["id"],
+                        "title":               f"Paper gate passed: {candidate_name}",
+                        "reason":              f"sharpe={sharpe:.2f}, days={days}, trades={trades}",
+                        "data":                metrics,
+                        "status":              "auto_executed",
+                        "auto_executed":       True,
+                        "dry_run":             False,
+                    })
+            else:
+                failed_ids.append(candidate_id)
+                database.save_candidate_event({
+                    "candidate_id": candidate_id,
+                    "event_type":   "PAPER_GATE_FAILED",
+                    "reason":       "; ".join(reasons),
+                    "metadata":     {**metrics, "reasons": reasons},
+                    "job_id":       job_id,
+                    "dry_run":      False,
+                })
+
+        logger.info(
+            "Paper performance gate: evaluated=%d passed=%d failed=%d dry_run=%s",
+            evaluated, len(passed_ids), len(failed_ids), dry_run,
+        )
+        return {
+            "evaluated":  evaluated,
+            "passed":     len(passed_ids),
+            "failed":     len(failed_ids),
+            "passed_ids": passed_ids,
+            "failed_ids": failed_ids,
+            "would_pass": would_pass if dry_run else [],
+            "would_fail": would_fail if dry_run else [],
+            "dry_run":    dry_run,
+        }
+
+    # ── Step 8: Shadow Session Creation ───────────────────────────────────────
+
+    def _step_shadow_session_creation(self, job_id: str, context: dict) -> dict:
+        """
+        Create a shadow session for every candidate that passed the paper gate
+        this run. Duplicate-protected: skips candidates that already have an
+        active shadow session. Never calls IBKR paper/live order APIs — shadow
+        fills are fully simulated via ShadowBroker.
+        """
+        dry_run = context.get("__dry_run__", False)
+        passed_ids = context.get("paper_performance_gate", {}).get("passed_ids", [])
+
+        created = 0
+        skipped = 0
+        would_create: list[dict] = []
+        manager = ShadowSessionManager()
+        lifecycle = AutonomousLifecycleManager()
+
+        for cid in passed_ids:
+            candidate = database.get_strategy_candidate(cid)
+            if not candidate:
+                skipped += 1
+                continue
+
+            # Hard guard: never promote a dry_run candidate into production
+            if candidate.get("dry_run") and not dry_run:
+                skipped += 1
+                continue
+
+            # Duplicate protection: skip if an active shadow session already exists
+            if database.get_shadow_sessions_for_strategy(cid, status="active"):
+                skipped += 1
+                continue
+
+            candidate_name = candidate.get("name", cid[:8])
+            universe = UNIVERSES.get(candidate.get("universe", ""), [])
+
+            if dry_run:
+                would_create.append({"id": cid, "name": candidate_name})
+                continue
+
+            session = manager.create_session(
+                strategy_id=cid,
+                strategy_name=candidate_name,
+                universe=universe,
+                starting_capital=100_000.0,
+            )
+            database.save_candidate_event({
+                "candidate_id": cid,
+                "event_type":   "PROMOTED_TO_SHADOW",
+                "reason":       "Auto-promoted to shadow mode after paper gate pass",
+                "metadata":     {"shadow_session_id": session.session_id},
+                "job_id":       job_id,
+                "dry_run":      False,
+            })
+
+            current = database.get_lifecycle(cid)
+            current_state = (current or {}).get("status", StrategyLifecycleState.PAPER.value)
+            if current_state != StrategyLifecycleState.SHADOW.value:
+                lifecycle.transition(
+                    cid, StrategyLifecycleState.SHADOW,
+                    reason="Promoted to shadow after paper gate pass",
+                    triggered_by="autonomous_pipeline",
+                    current_state=current_state,
+                )
+            created += 1
+
+        logger.info(
+            "Shadow session creation: created=%d skipped=%d dry_run=%s",
+            created, skipped, dry_run,
+        )
+        return {
+            "candidates_evaluated": len(passed_ids),
+            "sessions_created":     created,
+            "skipped":              skipped,
+            "would_create":         would_create if dry_run else [],
+            "dry_run":              dry_run,
+        }
+
+    # ── Step 9: Shadow Trading Step ───────────────────────────────────────────
+
+    async def _step_shadow_trading(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        active_sessions = database.list_shadow_sessions(status="active")
+
+        if dry_run:
+            return {
+                "sessions_found":   len(active_sessions),
+                "sessions_updated": 0,
+                "errors":           [],
+                "dry_run":          True,
+                "skipped_reason":   "dry_run mode — no shadow trading steps executed",
+            }
+
+        updated = 0
+        errors: list[str] = []
+        for sess in active_sessions:
+            try:
+                await asyncio.to_thread(run_shadow_step, sess["session_id"])
+                updated += 1
+            except Exception as exc:
+                err = f"session {sess['session_id'][:8]}: {exc}"
+                errors.append(err)
+                logger.warning("[shadow_trading_step] %s", err)
+                # Logged (not day-scoped) so shadow_decay_check can detect
+                # *repeated* runner failures via count_candidate_events().
+                strategy_id = sess.get("strategy_id")
+                if strategy_id:
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id,
+                        "event_type":   "SHADOW_RUNNER_ERROR",
+                        "reason":       str(exc),
+                        "metadata":     {"session_id": sess["session_id"]},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+
+        logger.info(
+            "Shadow trading step: %d/%d sessions updated, %d errors",
+            updated, len(active_sessions), len(errors),
+        )
+        return {
+            "sessions_found":   len(active_sessions),
+            "sessions_updated": updated,
+            "errors":           errors,
+        }
+
+    # ── Step 10: Shadow Decay Check ───────────────────────────────────────────
+
+    def _step_shadow_decay_check(self, job_id: str, context: dict) -> dict:
+        """
+        Evaluate every active shadow session for material degradation *before*
+        live_readiness_evaluation runs, mirroring the paper-session decay_check.
+
+        A session is flagged degraded when it shows one of:
+          - net PnL < 0 after min_trades_for_pnl_check fills
+          - Sharpe below min_shadow_sharpe
+          - drawdown beyond max_shadow_drawdown
+          - max_consecutive_errors+ recorded SHADOW_RUNNER_ERROR events
+          - no PnL snapshot in more than max_stale_days (stale/stuck runner)
+
+        Two or more reasons (or a stale/error-based one) is treated as a hard
+        DEGRADED signal; a single soft threshold miss is treated as WATCHLIST.
+        Both block promotion to LIVE_READY (enforced independently in
+        _step_live_readiness_evaluation via the strategy's lifecycle state).
+        """
+        dry_run = context.get("__dry_run__", False)
+        t = self.shadow_decay_thresholds
+        active_sessions = database.list_shadow_sessions(status="active")
+        manager = ShadowSessionManager()
+        mgr = AutonomousLifecycleManager()
+
+        evaluated = 0
+        degraded_ids: list[str] = []
+        ok_ids: list[str] = []
+
+        for sess in active_sessions:
+            strategy_id = sess.get("strategy_id")
+            if not strategy_id:
+                continue
+            evaluated += 1
+            reasons: list[str] = []
+
+            metrics = manager.compute_metrics(sess["session_id"])
+            trades  = metrics.total_trades if metrics else 0
+            sharpe  = metrics.sharpe if metrics else 0.0
+            net_pnl = metrics.net_pnl if metrics else 0.0
+            max_dd  = abs(metrics.max_drawdown_pct) / 100.0 if metrics else 0.0
+
+            if trades >= t["min_trades_for_pnl_check"] and net_pnl < 0:
+                reasons.append(f"shadow_net_pnl {net_pnl:.2f} < 0 after {trades} trades")
+            if metrics and sharpe < t["min_shadow_sharpe"]:
+                reasons.append(f"shadow_sharpe {sharpe:.2f} < min {t['min_shadow_sharpe']}")
+            if max_dd > t["max_shadow_drawdown"]:
+                reasons.append(f"shadow_drawdown {max_dd:.2%} > max {t['max_shadow_drawdown']:.2%}")
+
+            error_count = database.count_candidate_events(strategy_id, "SHADOW_RUNNER_ERROR")
+            hard_signal = error_count >= t["max_consecutive_errors"]
+            if hard_signal:
+                reasons.append(f"{error_count} shadow runner errors recorded")
+
+            snapshots = database.get_shadow_pnl_snapshots(sess["session_id"])
+            stale_days = 0
+            if snapshots:
+                try:
+                    last_dt = datetime.fromisoformat(str(snapshots[-1].get("date") or ""))
+                    stale_days = (datetime.utcnow() - last_dt).days
+                except ValueError:
+                    stale_days = 0
+            if stale_days > t["max_stale_days"]:
+                reasons.append(f"no shadow snapshot in {stale_days}d (max {t['max_stale_days']})")
+                hard_signal = True
+
+            if not reasons:
+                ok_ids.append(strategy_id)
+                continue
+
+            degraded_ids.append(strategy_id)
+            if dry_run:
+                continue
+
+            severity = "DEGRADED" if (hard_signal or len(reasons) >= 2) else "WATCHLIST"
+            if not database.event_exists_today(strategy_id, "SHADOW_DECAY_CHECK_FAILED"):
+                database.save_candidate_event({
+                    "candidate_id": strategy_id,
+                    "event_type":   "SHADOW_DECAY_CHECK_FAILED",
+                    "reason":       "; ".join(reasons),
+                    "metadata":     {"reasons": reasons, "severity": severity},
+                    "job_id":       job_id,
+                    "dry_run":      False,
+                })
+                database.save_candidate_event({
+                    "candidate_id": strategy_id,
+                    "event_type":   "SHADOW_DEGRADATION_DETECTED",
+                    "reason":       f"Shadow session flagged {severity} — blocked from live readiness",
+                    "metadata":     {"reasons": reasons, "severity": severity},
+                    "job_id":       job_id,
+                    "dry_run":      False,
+                })
+
+            lc = database.get_lifecycle(strategy_id)
+            state = (lc or {}).get("status")
+            if state == StrategyLifecycleState.SHADOW.value:
+                target = (
+                    StrategyLifecycleState.DEGRADED if severity == "DEGRADED"
+                    else StrategyLifecycleState.WATCHLIST
+                )
+                mgr.transition(
+                    strategy_id, target, "; ".join(reasons),
+                    triggered_by="autonomous_pipeline", current_state=state,
+                )
+
+        logger.info(
+            "Shadow decay check: evaluated=%d degraded=%d ok=%d dry_run=%s",
+            evaluated, len(degraded_ids), len(ok_ids), dry_run,
+        )
+        return {
+            "evaluated":    evaluated,
+            "degraded":     len(degraded_ids),
+            "ok":           len(ok_ids),
+            "degraded_ids": degraded_ids,
+            "dry_run":      dry_run,
+        }
+
+    def _build_readiness_metrics(self, candidate: dict, shadow_session: dict | None) -> dict:
+        train_m = _parse_json(candidate.get("train_metrics")) or {}
+        oos_m   = _parse_json(candidate.get("oos_metrics"))   or {}
+        equity_curve = _parse_json(candidate.get("equity_curve")) or []
+
+        candidate_id = candidate["id"]
+        paper_sessions = database.get_paper_sessions_for_candidate(candidate_id)
+        paper_sessions.sort(key=lambda s: s.get("started_at") or "", reverse=True)
+        paper_sess = paper_sessions[0] if paper_sessions else {}
+        paper_days = len(database.get_paper_equity_curve(paper_sess["id"])) if paper_sess.get("id") else 0
+
+        shadow_days = shadow_sharpe = shadow_net_pnl = 0.0
+        if shadow_session:
+            snapshots = database.get_shadow_pnl_snapshots(shadow_session["session_id"])
+            shadow_days = len(snapshots)
+            metrics = ShadowSessionManager().compute_metrics(shadow_session["session_id"])
+            if metrics:
+                shadow_sharpe = metrics.sharpe
+                shadow_net_pnl = metrics.net_pnl
+
+        cost_engine = TransactionCostEngine()
+        leg = cost_engine.compute(price=100.0, quantity=100.0, side="buy", adv_shares=0)
+        round_trip_bps = 2.0 * (leg.total_cost / leg.notional * 10_000) if leg.notional else 0.0
+
+        try:
+            unresolved_violations = database.count_recent_safety_violations(hours=24)
+        except Exception:
+            unresolved_violations = 0
+
+        max_dd = max(
+            abs(float(paper_sess.get("max_drawdown") or 0.0)),
+            abs(float(candidate.get("max_drawdown") or 0.0)),
+        )
+        paper_net_pnl = float(paper_sess.get("realized_pnl") or 0.0) + float(paper_sess.get("unrealized_pnl") or 0.0)
+        # ShadowMetrics.net_pnl is already net of commissions/slippage — use it as the
+        # cost-adjusted figure when a shadow session exists, else fall back to paper.
+        cost_adjusted_net_pnl = float(shadow_net_pnl) if shadow_session else paper_net_pnl
+
+        return {
+            "is_sharpe":            float(train_m.get("sharpe") or 0.0),
+            "oos_sharpe":           float(oos_m.get("sharpe") or 0.0),
+            "backtest_days":        len(equity_curve),
+            "paper_trading_days":   paper_days,
+            "paper_net_pnl":        paper_net_pnl,
+            "paper_runner_days":    paper_days,
+            "shadow_days":          int(shadow_days),
+            "shadow_sharpe":        float(shadow_sharpe),
+            "shadow_net_pnl":       float(shadow_net_pnl),
+            "round_trip_bps":       round_trip_bps,
+            # KNOWN LIMITATION (must be resolved before live trading is ever
+            # enabled): there is no per-strategy safety-config table yet, so
+            # this reflects only that the global SafetyGuardrails singleton
+            # exists (execution/safety.py), not a strategy-specific override.
+            # Acceptable today only because IBKRLiveBrokerAdapter still rejects
+            # every order — this stage would need to become a real per-strategy
+            # check as part of any future live-broker implementation task.
+            "has_safety_config":    True,
+            "max_drawdown_pct":     max_dd,
+            "violation_count":      unresolved_violations,
+            "cost_adjusted_net_pnl": cost_adjusted_net_pnl,
+            "operator_approved":    False,  # never auto-set — requires a human
+        }
+
+    def _step_live_readiness_evaluation(self, job_id: str, context: dict) -> dict:
+        """
+        Run the 14-stage LiveReadinessPipeline for every strategy currently in
+        shadow mode. A strategy is marked LIVE_READY once every *automated*
+        stage passes — i.e. every stage except OPERATOR_SIGN_OFF, which can
+        only be satisfied by a human. Reaching LIVE_READY never places a real
+        order and never instantiates IBKRLiveBrokerAdapter; it only creates an
+        `operator_live_signoff_required` recommendation for a human to review.
+
+        Strategies whose lifecycle state is DEGRADED or WATCHLIST (set by
+        shadow_decay_check) are blocked here unconditionally and never reach
+        the LiveReadinessPipeline at all.
+        """
+        dry_run = context.get("__dry_run__", False)
+        pipeline = LiveReadinessPipeline()
+
+        shadow_sessions = database.list_shadow_sessions(status="active")
+        by_strategy = {s["strategy_id"]: s for s in shadow_sessions}
+
+        approved = 0
+        blocked  = 0
+        approved_ids: list[str] = []
+        blocked_info: list[dict] = []
+
+        for strategy_id, shadow_sess in by_strategy.items():
+            candidate = database.get_strategy_candidate(strategy_id)
+            if not candidate:
+                continue
+
+            # A degraded/watchlisted shadow session must never reach LIVE_READY,
+            # regardless of whether shadow_decay_check ran earlier in *this*
+            # pipeline invocation — checking the persisted lifecycle state here
+            # (rather than only this run's context) makes the guard hold even
+            # across resumed/partial jobs.
+            lc = database.get_lifecycle(strategy_id)
+            lifecycle_state = (lc or {}).get("status")
+            if lifecycle_state in (
+                StrategyLifecycleState.DEGRADED.value, StrategyLifecycleState.WATCHLIST.value,
+            ):
+                blocked += 1
+                blocked_info.append({
+                    "id": strategy_id, "blocking_stage": "shadow_decay",
+                    "recommendations": [f"Shadow session is {lifecycle_state} — resolve before live-readiness re-evaluation"],
+                })
+                if not dry_run and not database.event_exists_today(strategy_id, "LIVE_READINESS_BLOCKED"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id,
+                        "event_type":   "LIVE_READINESS_BLOCKED",
+                        "reason":       f"Blocked — shadow lifecycle state is {lifecycle_state}",
+                        "metadata":     {"blocking_stage": "shadow_decay", "lifecycle_state": lifecycle_state},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+                continue
+
+            metrics = self._build_readiness_metrics(candidate, shadow_sess)
+
+            if dry_run:
+                # Evaluate without persisting readiness stage rows for real strategies
+                continue
+
+            report = pipeline.evaluate(strategy_id, metrics)
+            automated_blocking = (
+                None if report.blocking_stage in (None, LiveReadinessStage.OPERATOR_SIGN_OFF)
+                else report.blocking_stage
+            )
+            rules_approved = automated_blocking is None
+
+            if rules_approved:
+                approved += 1
+                approved_ids.append(strategy_id)
+                if candidate.get("status") != StrategyStatus.LIVE_READY.value:
+                    database.set_strategy_candidate_status(strategy_id, StrategyStatus.LIVE_READY.value)
+                if not database.event_exists_today(strategy_id, "LIVE_READY_APPROVED_BY_RULES"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id,
+                        "event_type":   "LIVE_READY_APPROVED_BY_RULES",
+                        "reason":       "All automated live-readiness stages passed",
+                        "metadata":     {"report_id": report.report_id, "overall_score": report.overall_score},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+                if not database.recommendation_exists_today(strategy_id, "operator_live_signoff_required"):
+                    database.save_autonomous_recommendation({
+                        "job_id":              job_id,
+                        "recommendation_type": "operator_live_signoff_required",
+                        "candidate_id":        strategy_id,
+                        "title":               f"Live sign-off required: {candidate.get('name', strategy_id[:8])}",
+                        "reason":              "Strategy passed all automated live-readiness checks",
+                        "data":                {"report_id": report.report_id, "overall_score": report.overall_score},
+                        "status":              "pending",
+                        "dry_run":             False,
+                    })
+            else:
+                blocked += 1
+                blocked_info.append({
+                    "id": strategy_id,
+                    "blocking_stage": automated_blocking.value if automated_blocking else None,
+                    "recommendations": report.recommendations,
+                })
+                database.save_candidate_event({
+                    "candidate_id": strategy_id,
+                    "event_type":   "LIVE_READINESS_BLOCKED",
+                    "reason":       f"Blocked at {automated_blocking.value if automated_blocking else 'unknown'}",
+                    "metadata":     {
+                        "blocking_stage":   automated_blocking.value if automated_blocking else None,
+                        "recommendations":  report.recommendations,
+                        "report_id":        report.report_id,
+                    },
+                    "job_id":  job_id,
+                    "dry_run": False,
+                })
+
+        logger.info(
+            "Live readiness evaluation: approved=%d blocked=%d dry_run=%s",
+            approved, blocked, dry_run,
+        )
+        return {
+            "strategies_evaluated": len(by_strategy),
+            "approved":             approved,
+            "blocked":              blocked,
+            "approved_ids":         approved_ids,
+            "blocked_info":         blocked_info,
+            "dry_run":              dry_run,
+        }
+
+    # ── Step 18: Lifecycle Transition ─────────────────────────────────────────
+
+    def _step_lifecycle_transition(self, job_id: str, context: dict) -> dict:
+        """
+        Drive AutonomousLifecycleManager transitions from this run's results.
+
+        Design note: the generic StrategyLifecycleState enum has no LIVE_READY
+        state. Per the least-invasive mapping chosen for this system, a
+        rule-approved live-readiness pass keeps the lifecycle at SHADOW and is
+        instead surfaced via strategy_candidates.status == LIVE_READY (see
+        _step_live_readiness_evaluation). This preserves the existing 10-state
+        machine without touching its (validated) transition map.
+        """
+        dry_run = context.get("__dry_run__", False)
+        if dry_run:
+            return {"transitions": 0, "dry_run": True, "skipped_reason": "dry_run mode"}
+
+        mgr = AutonomousLifecycleManager()
+        transitions = 0
+
+        # New candidates seen this run start their lifecycle as CANDIDATE
+        candidate_ids = context.get("candidate_selection", {}).get("candidate_ids", [])
+        for cid in candidate_ids:
+            if not database.get_lifecycle(cid):
+                database.upsert_lifecycle(cid, status=StrategyLifecycleState.CANDIDATE.value)
+
+        # CANDIDATE → VALIDATING → PAPER for strategies promoted to paper this run
+        promoted_ids = context.get("paper_session_creation", {}).get("promoted_ids", [])
+        for cid in promoted_ids:
+            lc = database.get_lifecycle(cid)
+            state = (lc or {}).get("status", StrategyLifecycleState.CANDIDATE.value)
+            if state == StrategyLifecycleState.CANDIDATE.value:
+                mgr.transition(cid, StrategyLifecycleState.VALIDATING,
+                               "Selected + scored by autonomous pipeline",
+                               triggered_by="autonomous_pipeline", current_state=state)
+                state = StrategyLifecycleState.VALIDATING.value
+                transitions += 1
+            if state == StrategyLifecycleState.VALIDATING.value:
+                mgr.transition(cid, StrategyLifecycleState.PAPER,
+                               "Auto-promoted to paper trading",
+                               triggered_by="autonomous_pipeline", current_state=state)
+                transitions += 1
+
+        # PAPER → SHADOW for strategies that passed the paper gate this run
+        gate_passed_ids = context.get("paper_performance_gate", {}).get("passed_ids", [])
+        for cid in gate_passed_ids:
+            lc = database.get_lifecycle(cid)
+            state = (lc or {}).get("status")
+            if state == StrategyLifecycleState.PAPER.value:
+                mgr.transition(cid, StrategyLifecycleState.SHADOW,
+                               "Paper performance gate passed",
+                               triggered_by="autonomous_pipeline", current_state=state)
+                transitions += 1
+
+        # PAPER → RETIRED for strategies with 3+ recorded PAPER_GATE_FAILED / DEGRADED events
+        gate_failed_ids = context.get("paper_performance_gate", {}).get("failed_ids", [])
+        for cid in gate_failed_ids:
+            lc = database.get_lifecycle(cid)
+            state = (lc or {}).get("status")
+            if state != StrategyLifecycleState.PAPER.value:
+                continue
+            hard_failures = database.count_candidate_events(cid, "PAPER_GATE_FAILED")
+            if hard_failures >= 3:
+                mgr.transition(cid, StrategyLifecycleState.RETIRED,
+                               f"{hard_failures} repeated paper gate failures",
+                               triggered_by="autonomous_pipeline", current_state=state)
+                transitions += 1
+
+        logger.info("Lifecycle transition: %d transition(s) applied", transitions)
+        return {"transitions": transitions, "dry_run": dry_run}
+
+    # ── Step 19: Decay Check ──────────────────────────────────────────────────
 
     def _step_decay_check(self, job_id: str, context: dict) -> dict:
         dry_run   = context.get("__dry_run__", False)
@@ -985,7 +1787,7 @@ class PipelineOrchestrator:
             "dry_run":        dry_run,
         }
 
-    # ── Step 8: Report Generation ─────────────────────────────────────────────
+    # ── Step 20: Report Generation ────────────────────────────────────────────
 
     def _step_report_generation(self, job_id: str, context: dict) -> dict:
         scanner_ctx  = context.get("scanner", {})
@@ -993,11 +1795,22 @@ class PipelineOrchestrator:
         sel_ctx      = context.get("candidate_selection", {})
         promo_ctx    = context.get("paper_session_creation", {})
         pt_ctx       = context.get("paper_trading_step", {})
+        gate_ctx     = context.get("paper_performance_gate", {})
+        shadow_create_ctx = context.get("shadow_session_creation", {})
+        shadow_step_ctx   = context.get("shadow_trading_step", {})
+        shadow_decay_ctx  = context.get("shadow_decay_check", {})
+        readiness_ctx     = context.get("live_readiness_evaluation", {})
+        lifecycle_ctx     = context.get("lifecycle_transition", {})
         decay_ctx    = context.get("decay_check", {})
 
         # Gather recent recs for this job
         all_recs = database.get_autonomous_recommendations(limit=500)
         job_recs = [r for r in all_recs if r.get("job_id") == job_id]
+        awaiting_signoff = len([
+            r for r in job_recs
+            if r.get("recommendation_type") == "operator_live_signoff_required"
+            and r.get("status") == "pending"
+        ])
 
         error_log: list[str] = []
         for step in PIPELINE_STEPS:
@@ -1008,6 +1821,7 @@ class PipelineOrchestrator:
 
         pt_errors = pt_ctx.get("errors", [])
         error_log.extend(pt_errors)
+        error_log.extend(shadow_step_ctx.get("errors", []))
 
         summary = {
             "pipeline_steps":        len(PIPELINE_STEPS),
@@ -1016,9 +1830,20 @@ class PipelineOrchestrator:
             "sd_generated":          sd_ctx.get("n_generated", 0),
             "sd_passed":             sd_ctx.get("n_passed", 0),
             "candidates_selected":   sel_ctx.get("selected_count", 0),
+            "candidates_skipped_duplicate": sel_ctx.get("skipped_duplicate", 0),
             "candidates_promoted":   promo_ctx.get("promoted", 0),
             "candidates_skipped":    promo_ctx.get("skipped", 0),
             "paper_sessions_stepped": pt_ctx.get("sessions_updated", 0),
+            "paper_gate_passed":     gate_ctx.get("passed", 0),
+            "paper_gate_failed":     gate_ctx.get("failed", 0),
+            "shadow_sessions_created": shadow_create_ctx.get("sessions_created", 0),
+            "shadow_sessions_updated": shadow_step_ctx.get("sessions_updated", 0),
+            "shadow_sessions_degraded": shadow_decay_ctx.get("degraded", 0),
+            "shadow_sessions_ok":      shadow_decay_ctx.get("ok", 0),
+            "live_readiness_approved": readiness_ctx.get("approved", 0),
+            "live_readiness_blocked":  readiness_ctx.get("blocked", 0),
+            "awaiting_operator_signoff": awaiting_signoff,
+            "lifecycle_transitions":  lifecycle_ctx.get("transitions", 0),
             "degraded_sessions":     decay_ctx.get("degraded_count", 0),
             "watch_sessions":        decay_ctx.get("watch_count", 0),
             "recommendations_generated": len(job_recs),

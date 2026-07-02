@@ -3974,6 +3974,85 @@ def get_candidate_events(candidate_id: str, limit: int = 50) -> list[dict]:
     return [_row_to_dict(r) for r in rows]
 
 
+def event_exists_today(candidate_id: str, event_type: str) -> bool:
+    """True if a candidate event of this type was already recorded today (UTC)."""
+    today = datetime.utcnow().date().isoformat()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM autonomous_candidate_events "
+            "WHERE candidate_id=? AND event_type=? AND created_at LIKE ? LIMIT 1",
+            (candidate_id, event_type, f"{today}%"),
+        ).fetchone()
+    return row is not None
+
+
+def count_candidate_events(candidate_id: str, event_type: str) -> int:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM autonomous_candidate_events "
+            "WHERE candidate_id=? AND event_type=?",
+            (candidate_id, event_type),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def recommendation_exists_today(candidate_id: str | None, recommendation_type: str) -> bool:
+    """True if a recommendation of this type for this candidate was created today (UTC).
+
+    Unlike recommendation_exists(), this is NOT scoped to a single job_id — it guards
+    against duplicate recommendations across repeated same-day pipeline runs.
+    """
+    today = datetime.utcnow().date().isoformat()
+    with _connect() as conn:
+        conditions = ["recommendation_type=?", "created_at LIKE ?"]
+        params: list = [recommendation_type, f"{today}%"]
+        if candidate_id:
+            conditions.append("candidate_id=?")
+            params.append(candidate_id)
+        where = " AND ".join(conditions)
+        row = conn.execute(
+            f"SELECT id FROM autonomous_recommendations WHERE {where} LIMIT 1",
+            params,
+        ).fetchone()
+    return row is not None
+
+
+def get_strategy_candidates_created_today(
+    exclude_run_id: str | None = None, exclude_dry_run: bool = True
+) -> list[dict]:
+    """All strategy_candidates created today (any run), for same-day duplicate-signature checks."""
+    today = datetime.utcnow().date().isoformat()
+    conditions = ["created_at LIKE ?"]
+    params: list = [f"{today}%"]
+    if exclude_run_id:
+        conditions.append("run_id != ?")
+        params.append(exclude_run_id)
+    if exclude_dry_run:
+        conditions.append("(dry_run=0 OR dry_run IS NULL)")
+    where = " AND ".join(conditions)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM strategy_candidates WHERE {where}", params
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_shadow_sessions_for_strategy(strategy_id: str, status: str | None = None) -> list[dict]:
+    with _connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM shadow_sessions WHERE strategy_id=? AND status=? "
+                "ORDER BY created_at DESC",
+                (strategy_id, status),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM shadow_sessions WHERE strategy_id=? ORDER BY created_at DESC",
+                (strategy_id,),
+            ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
 # ── Threshold history ─────────────────────────────────────────────────────────
 
 def get_current_thresholds() -> dict:

@@ -192,6 +192,15 @@ class LiveReadinessPipeline:
         """
         Run the full pipeline.
 
+        INTENTIONALLY APPEND-ONLY: every call inserts a fresh row into
+        readiness_stages / readiness_reports via database.save_readiness_stage /
+        save_readiness_report, even if called again for the same strategy the
+        same day. This is deliberate audit-log behaviour (the caller — e.g.
+        the autonomous pipeline's live_readiness_evaluation step — is
+        responsible for deduplicating the *actions* it takes on the result,
+        such as status changes/recommendations/events). Do not mistake the
+        growing report history for an idempotency bug.
+
         Parameters
         ──────────
         strategy_id : unique strategy identifier

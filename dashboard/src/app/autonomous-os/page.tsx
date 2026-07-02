@@ -148,6 +148,10 @@ function elapsed(start: string | null, end: string | null): string {
   if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`
   return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`
 }
+function summaryNum(summary: Record<string, unknown> | null | undefined, key: string): number {
+  const v = summary?.[key]
+  return typeof v === 'number' ? v : 0
+}
 function secondsAgo(ts: string | null | undefined): string {
   if (!ts) return '—'
   const secs = Math.round((Date.now() - new Date(ts).getTime()) / 1000)
@@ -241,6 +245,18 @@ function StaleWarningBanner({ jobs }: { jobs: Job[] }) {
             Job <span className="font-mono">{j.id.slice(0, 8)}</span> {j.status === 'timeout' ? 'timed out' : 'went stale'}. Pipeline may need attention.
           </div>
         ))}
+      </div>
+    </div>
+  )
+}
+
+function LiveReadyWarningBanner() {
+  return (
+    <div className="mb-4 p-3 bg-yellow-900/20 border border-yellow-700/50 rounded flex items-start gap-2">
+      <span className="text-yellow-400 text-sm shrink-0">🛈</span>
+      <div className="text-yellow-300 text-xs leading-relaxed">
+        <span className="font-medium">Live-ready means the strategy passed automated checks.</span>{' '}
+        Real-money execution is still disabled until operator approval and live broker implementation.
       </div>
     </div>
   )
@@ -363,17 +379,24 @@ function SchedulerCard({
 
 const PIPELINE_STEPS = [
   'scanner', 'strategy_discovery', 'candidate_selection', 'suspicion_scoring',
-  'paper_session_creation', 'paper_trading_step', 'decay_check', 'report_generation',
+  'paper_session_creation', 'paper_trading_step', 'paper_performance_gate',
+  'shadow_session_creation', 'shadow_trading_step', 'live_readiness_evaluation',
+  'lifecycle_transition', 'decay_check', 'report_generation',
 ]
 const STEP_LABELS: Record<string, string> = {
-  scanner:                'Scanner',
-  strategy_discovery:     'Strategy Discovery',
-  candidate_selection:    'Candidate Selection',
-  suspicion_scoring:      'Suspicion Scoring',
-  paper_session_creation: 'Session Creation',
-  paper_trading_step:     'Paper Trade Step',
-  decay_check:            'Decay Check',
-  report_generation:      'Report',
+  scanner:                    'Scanner',
+  strategy_discovery:         'Strategy Discovery',
+  candidate_selection:        'Candidate Selection',
+  suspicion_scoring:          'Suspicion Scoring',
+  paper_session_creation:     'Session Creation',
+  paper_trading_step:         'Paper Trade Step',
+  paper_performance_gate:     'Paper Gate',
+  shadow_session_creation:    'Shadow Creation',
+  shadow_trading_step:        'Shadow Trade Step',
+  live_readiness_evaluation:  'Live Readiness',
+  lifecycle_transition:       'Lifecycle',
+  decay_check:                'Decay Check',
+  report_generation:          'Report',
 }
 
 function PipelineProgress({ job, isRunning }: { job: Job | null; isRunning: boolean }) {
@@ -412,7 +435,7 @@ function PipelineProgress({ job, isRunning }: { job: Job | null; isRunning: bool
               </span>
             )}
           </div>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
             {PIPELINE_STEPS.map((step, i) => {
               const rec      = stepMap[step]
               const st       = rec?.status ?? 'pending'
@@ -615,12 +638,17 @@ function CandidateTimelineDrawer({
   }, [candidateId])
 
   const statusColor: Record<string, string> = {
-    SCORED:              'border-blue-600 bg-blue-900/20 text-blue-300',
-    PROMOTED_TO_PAPER:   'border-emerald-600 bg-emerald-900/20 text-emerald-300',
-    PAPER_WATCH:         'border-yellow-600 bg-yellow-900/20 text-yellow-300',
-    DEGRADED:            'border-red-600 bg-red-900/20 text-red-300',
-    RETIRED:             'border-gray-600 bg-gray-800/20 text-gray-400',
-    REJECTED:            'border-red-800 bg-red-900/10 text-red-500',
+    SCORED:                        'border-blue-600 bg-blue-900/20 text-blue-300',
+    PROMOTED_TO_PAPER:             'border-emerald-600 bg-emerald-900/20 text-emerald-300',
+    PAPER_WATCH:                   'border-yellow-600 bg-yellow-900/20 text-yellow-300',
+    DEGRADED:                      'border-red-600 bg-red-900/20 text-red-300',
+    RETIRED:                       'border-gray-600 bg-gray-800/20 text-gray-400',
+    REJECTED:                      'border-red-800 bg-red-900/10 text-red-500',
+    PAPER_GATE_PASSED:             'border-emerald-600 bg-emerald-900/20 text-emerald-300',
+    PAPER_GATE_FAILED:             'border-red-700 bg-red-900/10 text-red-400',
+    PROMOTED_TO_SHADOW:            'border-cyan-600 bg-cyan-900/20 text-cyan-300',
+    LIVE_READY_APPROVED_BY_RULES:  'border-emerald-500 bg-emerald-900/30 text-emerald-300',
+    LIVE_READINESS_BLOCKED:        'border-yellow-700 bg-yellow-900/10 text-yellow-400',
   }
 
   return (
@@ -1073,7 +1101,10 @@ export default function AutonomousOSPage() {
         <div>
           <h1 className="text-lg font-bold text-white">Autonomous OS</h1>
           <p className="text-gray-500 text-xs mt-0.5">
-            Rule-based daily pipeline · No AI · No live trading · Paper trading only
+            Discovery → Backtest/OOS → Paper → Shadow → Live Ready → Operator Approval
+          </p>
+          <p className="text-gray-600 text-xs mt-0.5">
+            Rule-based daily pipeline · No AI · No real-money trading
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1117,6 +1148,7 @@ export default function AutonomousOSPage() {
 
       {/* Stale/timeout warning */}
       <StaleWarningBanner jobs={jobs} />
+      <LiveReadyWarningBanner />
 
       {actionError && (
         <div className="mb-4 p-3 bg-red-900/30 border border-red-800/50 rounded text-red-400 text-xs">
@@ -1156,7 +1188,7 @@ export default function AutonomousOSPage() {
       )}
 
       {/* Stats row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2 mb-6">
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2 mb-3">
         <StatCard
           label="Pipeline Status"
           value={isRunning ? 'RUNNING' : (latestJob?.status?.toUpperCase() ?? 'IDLE')}
@@ -1188,6 +1220,50 @@ export default function AutonomousOSPage() {
           value={pendingRecs.length}
           color={pendingRecs.length > 0 ? 'text-yellow-400' : 'text-gray-400'}
           sub="recommendations"
+        />
+      </div>
+
+      {/* Shadow / live-readiness stats row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2 mb-6">
+        <StatCard
+          label="Paper Gate Passed"
+          value={summaryNum(latestReport?.summary, 'paper_gate_passed')}
+          color="text-emerald-400"
+          sub="→ shadow eligible"
+        />
+        <StatCard
+          label="Paper Gate Failed"
+          value={summaryNum(latestReport?.summary, 'paper_gate_failed')}
+          color="text-gray-400"
+        />
+        <StatCard
+          label="Shadow Created"
+          value={summaryNum(latestReport?.summary, 'shadow_sessions_created')}
+          color="text-cyan-400"
+          sub="this run"
+        />
+        <StatCard
+          label="Shadow Updated"
+          value={summaryNum(latestReport?.summary, 'shadow_sessions_updated')}
+          color="text-cyan-400"
+          sub="active sessions"
+        />
+        <StatCard
+          label="Live Readiness Approved"
+          value={summaryNum(latestReport?.summary, 'live_readiness_approved')}
+          color="text-emerald-400"
+          sub="rules passed"
+        />
+        <StatCard
+          label="Live Readiness Blocked"
+          value={summaryNum(latestReport?.summary, 'live_readiness_blocked')}
+          color="text-gray-400"
+        />
+        <StatCard
+          label="Awaiting Sign-off"
+          value={summaryNum(latestReport?.summary, 'awaiting_operator_signoff')}
+          color={summaryNum(latestReport?.summary, 'awaiting_operator_signoff') > 0 ? 'text-yellow-400' : 'text-gray-400'}
+          sub="live-ready strategies"
         />
       </div>
 
