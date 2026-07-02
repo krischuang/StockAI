@@ -60,10 +60,53 @@ sys.modules["yfinance"] = _YF_STUB
 from quant_platform.core import database
 from quant_platform.autonomous.orchestrator import (
     DEFAULT_THRESHOLDS,
+    PIPELINE_STEPS,
     check_promotion_thresholds,
     check_session_degradation,
     compute_suspicion_score,
 )
+
+
+class TestPipelineStepsExtended:
+    """Phase 4.7/4.8 — pipeline extended from 8 to 20 steps (paper → shadow → IBKR paper → live-ready)."""
+
+    def test_pipeline_has_20_steps(self):
+        assert len(PIPELINE_STEPS) == 20
+
+    def test_legacy_8_steps_still_present_and_in_order(self):
+        """Backward compatibility: none of the original 8 steps were removed or reordered."""
+        legacy = [
+            "scanner", "strategy_discovery", "candidate_selection", "suspicion_scoring",
+            "paper_session_creation", "paper_trading_step", "decay_check", "report_generation",
+        ]
+        assert [s for s in PIPELINE_STEPS if s in legacy] == legacy
+
+    def test_new_steps_present(self):
+        for step in (
+            "paper_performance_gate", "shadow_session_creation",
+            "shadow_trading_step", "shadow_decay_check",
+            "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
+            "ibkr_paper_order_submission", "ibkr_paper_sync",
+            "ibkr_reconciliation", "ibkr_paper_performance_gate",
+            "live_readiness_evaluation", "lifecycle_transition",
+        ):
+            assert step in PIPELINE_STEPS
+
+    def test_shadow_decay_check_runs_before_live_readiness(self):
+        idx = {s: i for i, s in enumerate(PIPELINE_STEPS)}
+        assert idx["shadow_trading_step"] < idx["shadow_decay_check"]
+        assert idx["shadow_decay_check"] < idx["live_readiness_evaluation"]
+
+    def test_ibkr_paper_steps_run_between_shadow_decay_and_live_readiness(self):
+        idx = {s: i for i, s in enumerate(PIPELINE_STEPS)}
+        ibkr_steps = [
+            "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
+            "ibkr_paper_order_submission", "ibkr_paper_sync",
+            "ibkr_reconciliation", "ibkr_paper_performance_gate",
+        ]
+        assert idx["shadow_decay_check"] < idx[ibkr_steps[0]]
+        assert idx[ibkr_steps[-1]] < idx["live_readiness_evaluation"]
+        assert [idx[s] for s in ibkr_steps] == sorted(idx[s] for s in ibkr_steps)
 
 
 # ── shared fixtures ───────────────────────────────────────────────────────────

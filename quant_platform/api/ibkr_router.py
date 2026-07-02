@@ -22,6 +22,13 @@ POST /api/ibkr/tickle                  Manually keep the session alive
 GET  /api/ibkr/executions              Execution audit trail
 GET  /api/ibkr/status                  Full IBKR + system health summary
 GET  /api/ibkr/reconciliation          Run or fetch PnL reconciliation
+
+Strategy-aware IBKR paper trading (Phase 4.8, read-only — writes happen only
+through the autonomous pipeline / scripts/run_ibkr_paper_sync.py):
+GET  /api/ibkr/paper/decisions         Decision records (incl. rejections)
+GET  /api/ibkr/paper/orders            Strategy-linked order tracking
+GET  /api/ibkr/paper/strategies        Per-strategy IBKR paper state + status
+GET  /api/ibkr/paper/account-snapshot  Latest immutable broker-state snapshot(s)
 """
 
 from __future__ import annotations
@@ -577,3 +584,59 @@ def get_reconciliation(run: bool = False, limit: int = 10):
         "report": None,
         "history": database.get_reconciliation_runs(limit=limit),
     }
+
+
+# ── Strategy-aware IBKR paper trading (Phase 4.8, read-only) ──────────────────
+# All writes for this flow happen through the autonomous pipeline / sync
+# script — these endpoints exist only to feed the dashboard's IBKR Paper tab.
+
+@router.get("/paper/decisions")
+def get_paper_decisions(strategy_id: str | None = None, trading_date: str | None = None, limit: int = 100):
+    """Recent IBKR paper decision records (including rejections — nothing is silently dropped)."""
+    return {
+        "decisions": database.get_ibkr_paper_decisions(
+            strategy_id=strategy_id, trading_date=trading_date, limit=limit
+        ),
+    }
+
+
+@router.get("/paper/orders")
+def get_paper_orders(strategy_id: str | None = None, status: str | None = None, limit: int = 100):
+    """Strategy-linked IBKR paper orders (separate from the account-wide /executions audit)."""
+    return {
+        "orders": database.get_ibkr_paper_orders(strategy_id=strategy_id, status=status, limit=limit),
+    }
+
+
+@router.get("/paper/strategies")
+def get_paper_strategies():
+    """
+    One entry per strategy currently in an IBKR-paper-relevant status
+    (eligible / active / degraded / paused), with its running performance
+    counters and any unresolved per-strategy reconciliation warnings.
+    """
+    from ..strategy_discovery.definitions import StrategyStatus
+
+    statuses = [
+        StrategyStatus.IB_PAPER_ELIGIBLE.value, StrategyStatus.IB_PAPER_ACTIVE.value,
+        StrategyStatus.IB_PAPER_DEGRADED.value, StrategyStatus.IB_PAPER_PAUSED.value,
+    ]
+    entries = []
+    for status in statuses:
+        for c in database.get_strategy_candidates(status=status, limit=200, exclude_dry_run=True):
+            state = database.get_ibkr_paper_strategy_state(c["id"]) or {}
+            warnings = database.get_reconciliation_warnings_for_strategy(c["id"], unresolved_only=True, limit=10)
+            entries.append({
+                "id": c["id"], "name": c.get("name"), "status": c.get("status"),
+                "universe": c.get("universe"), "state": state, "unresolved_warnings": warnings,
+            })
+    return {"strategies": entries, "total": len(entries)}
+
+
+@router.get("/paper/account-snapshot")
+def get_paper_account_snapshot(limit: int = 1):
+    """Latest immutable IBKR account snapshot(s) written by ibkr_paper_sync."""
+    if limit <= 1:
+        snap = database.get_latest_ibkr_account_snapshot()
+        return {"snapshot": snap}
+    return {"snapshots": database.get_ibkr_account_snapshots(limit=limit)}

@@ -118,11 +118,14 @@ def _make_active_paper_session(
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestPipelineStageOrder:
-    def test_pipeline_includes_all_14_stages_in_order(self):
+    def test_pipeline_includes_all_20_stages_in_order(self):
         expected = [
             "scanner", "strategy_discovery", "candidate_selection", "suspicion_scoring",
             "paper_session_creation", "paper_trading_step", "paper_performance_gate",
             "shadow_session_creation", "shadow_trading_step", "shadow_decay_check",
+            "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
+            "ibkr_paper_order_submission", "ibkr_paper_sync",
+            "ibkr_reconciliation", "ibkr_paper_performance_gate",
             "live_readiness_evaluation", "lifecycle_transition", "decay_check", "report_generation",
         ]
         assert PIPELINE_STEPS == expected
@@ -133,7 +136,8 @@ class TestPipelineStageOrder:
         assert idx["paper_performance_gate"] < idx["shadow_session_creation"]
         assert idx["shadow_session_creation"] < idx["shadow_trading_step"]
         assert idx["shadow_trading_step"] < idx["shadow_decay_check"]
-        assert idx["shadow_decay_check"] < idx["live_readiness_evaluation"]
+        assert idx["shadow_decay_check"] < idx["ibkr_paper_eligibility_check"]
+        assert idx["ibkr_paper_performance_gate"] < idx["live_readiness_evaluation"]
         assert idx["live_readiness_evaluation"] < idx["lifecycle_transition"]
         assert idx["lifecycle_transition"] < idx["decay_check"]
         assert idx["decay_check"] < idx["report_generation"]

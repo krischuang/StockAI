@@ -16,15 +16,45 @@ Pipeline steps
    8. shadow_session_creation    — auto-promote paper-gate winners to shadow mode
    9. shadow_trading_step        — run one forward step for every active shadow session
   10. shadow_decay_check         — flag materially-degraded shadow sessions before readiness
-  11. live_readiness_evaluation  — run the 14-stage LiveReadinessPipeline per shadow strategy
-  12. lifecycle_transition       — apply AutonomousLifecycleManager transitions
-  13. decay_check                — flag degrading paper sessions
-  14. report_generation          — persist daily report + recommendations
+  11. ibkr_paper_eligibility_check — gate healthy shadow strategies onto the IBKR paper account
+  12. ibkr_paper_order_generation  — generate + persist decision records for eligible strategies
+  13. ibkr_paper_order_submission  — submit generated decisions via ExecutionService + IBKRPaperBrokerAdapter
+  14. ibkr_paper_sync              — refresh orders/positions/account state from the IBKR gateway
+  15. ibkr_reconciliation          — compare internal expected vs IBKR actual state
+  16. ibkr_paper_performance_gate  — promote/pause based on verified IBKR paper performance
+  17. live_readiness_evaluation  — run the 14-stage LiveReadinessPipeline per shadow strategy
+  18. lifecycle_transition       — apply AutonomousLifecycleManager transitions
+  19. decay_check                — flag degrading paper sessions
+  20. report_generation          — persist daily report + recommendations
 
-Steps 7-10 never place real orders. Reaching LIVE_READY means the strategy
-passed every *automated* readiness stage; real-money execution still requires
-manual operator sign-off (see execution.readiness.LiveReadinessStage.OPERATOR_SIGN_OFF)
-plus a concrete live broker implementation — neither of which this task enables.
+Steps 7-16 never place real orders and never instantiate IBKRLiveBrokerAdapter —
+steps 11-16 place *simulated-fill* orders in the IBKR **paper** account only
+(account_id must start "DU"; enforced in IBKRPaperBrokerAdapter, and again,
+defensively, in execution/ibkr_paper_pipeline.submit_decision()).
+Reaching LIVE_READY means the strategy passed every *automated* readiness stage;
+real-money execution still requires manual operator sign-off (see
+execution.readiness.LiveReadinessStage.OPERATOR_SIGN_OFF) plus a concrete live
+broker implementation — neither of which this task enables.
+
+IBKR paper status mapping (Phase 4.8, same least-invasive approach as LIVE_READY)
+───────────────────────────────────────────────────────────────────────────────
+No new AutonomousLifecycleManager state was added for IBKR paper trading either
+— the lifecycle stays at SHADOW throughout. Instead, strategy_candidates.status
+gains 4 new values (strategy_discovery/definitions.py StrategyStatus):
+  IB_PAPER_ELIGIBLE  — passed ibkr_paper_eligibility_check
+  IB_PAPER_ACTIVE    — passed ibkr_paper_performance_gate (currently placing orders)
+  IB_PAPER_DEGRADED  — ibkr paper metrics degraded (not currently used to auto-set;
+                       reserved for future finer-grained degradation, see limitation below)
+  IB_PAPER_PAUSED    — IBKR_RECONCILIATION_FAILED; also blocks LIVE_READY
+IB_PAPER_PAUSED/DEGRADED strategies are blocked from live_readiness_evaluation
+by the same lifecycle-state pre-check pattern used for shadow_decay_check.
+
+KNOWN LIMITATION: IBKR positions are account-wide, not tagged per strategy.
+This implementation assumes at most one IB_PAPER_ELIGIBLE/ACTIVE strategy
+trades a given symbol at a time (enforced in ibkr_paper_pipeline.check_eligibility,
+not just assumed) so "this strategy's IBKR position" == "the account's IBKR
+position in that symbol". True multi-strategy-same-symbol netting is out of
+scope for this PR.
 
 Idempotency notes
 ──────────────────
@@ -65,9 +95,12 @@ from typing import Any
 import numpy as np
 
 from ..core import database
-from ..execution.adapters import ShadowBrokerAdapter
+from ..execution import ibkr_paper_pipeline
+from ..execution.adapters import ExecutionService, IBKRPaperBrokerAdapter, ShadowBrokerAdapter
 from ..execution.costs import TransactionCostEngine
+from ..execution.modes import TradingMode
 from ..execution.readiness import LiveReadinessPipeline, LiveReadinessStage
+from ..execution.safety import SafetyConfig
 from ..governance.lifecycle_manager import AutonomousLifecycleManager, StrategyLifecycleState
 from ..paper_trading.session_runner import run_step
 from ..shadow.session import ShadowSessionManager
@@ -88,11 +121,46 @@ PIPELINE_STEPS = [
     "shadow_session_creation",
     "shadow_trading_step",
     "shadow_decay_check",
+    "ibkr_paper_eligibility_check",
+    "ibkr_paper_order_generation",
+    "ibkr_paper_order_submission",
+    "ibkr_paper_sync",
+    "ibkr_reconciliation",
+    "ibkr_paper_performance_gate",
     "live_readiness_evaluation",
     "lifecycle_transition",
     "decay_check",
     "report_generation",
 ]
+
+# Module-level lazy singleton — mirrors the pattern already used in
+# api/ibkr_router.py. Only ever wraps IBKRPaperBrokerAdapter; the live adapter
+# is never imported here.
+_ibkr_adapter: "IBKRPaperBrokerAdapter | None" = None
+_ibkr_svc: "ExecutionService | None" = None
+
+
+def _get_ibkr_adapter_and_service() -> tuple["IBKRPaperBrokerAdapter", "ExecutionService"]:
+    """
+    Lazily create the module-level IBKR paper adapter + service.
+
+    Raises if IBKR is not configured (no secrets / gateway unreachable) —
+    every caller in this module catches this and soft-fails the step, the
+    same way _step_scanner soft-fails when live_trader isn't installed.
+    """
+    global _ibkr_adapter, _ibkr_svc
+    if _ibkr_adapter is None:
+        from ..execution.brokers.ibkr import load_secrets
+        secrets = load_secrets()
+        secrets.validate()
+        _ibkr_adapter = IBKRPaperBrokerAdapter(secrets=secrets)
+        _ibkr_svc = ExecutionService(
+            _ibkr_adapter,
+            safety_config=SafetyConfig(
+                enforce_for_modes=[TradingMode.PAPER, TradingMode.SHADOW, TradingMode.LIVE],
+            ),
+        )
+    return _ibkr_adapter, _ibkr_svc
 
 DEFAULT_THRESHOLDS: dict = {
     "min_oos_sharpe":           0.8,
@@ -634,6 +702,26 @@ class PipelineOrchestrator:
         if step == "shadow_decay_check":
             return await asyncio.to_thread(
                 self._step_shadow_decay_check, job_id, context
+            )
+        if step == "ibkr_paper_eligibility_check":
+            return await asyncio.to_thread(
+                self._step_ibkr_paper_eligibility_check, job_id, context
+            )
+        if step == "ibkr_paper_order_generation":
+            return await asyncio.to_thread(
+                self._step_ibkr_paper_order_generation, job_id, context
+            )
+        if step == "ibkr_paper_order_submission":
+            return await asyncio.to_thread(
+                self._step_ibkr_paper_order_submission, job_id, context
+            )
+        if step == "ibkr_paper_sync":
+            return await asyncio.to_thread(self._step_ibkr_paper_sync, job_id, context)
+        if step == "ibkr_reconciliation":
+            return await asyncio.to_thread(self._step_ibkr_reconciliation, job_id, context)
+        if step == "ibkr_paper_performance_gate":
+            return await asyncio.to_thread(
+                self._step_ibkr_paper_performance_gate, job_id, context
             )
         if step == "live_readiness_evaluation":
             return await asyncio.to_thread(
@@ -1447,6 +1535,295 @@ class PipelineOrchestrator:
             "dry_run":      dry_run,
         }
 
+    # ── Step 11: IBKR Paper Eligibility Check ─────────────────────────────────
+
+    def _step_ibkr_paper_eligibility_check(self, job_id: str, context: dict) -> dict:
+        """
+        Gate SHADOW-lifecycle strategies onto the IBKR paper account. Only
+        strategies not already IB_PAPER_* / LIVE_READY are (re-)evaluated —
+        naturally idempotent since a passing candidate's status changes and
+        is excluded from future runs' candidate pool.
+        """
+        dry_run = context.get("__dry_run__", False)
+        shadow_lifecycles = database.get_all_lifecycles(status="shadow")
+
+        evaluated = 0
+        eligible_ids: list[str] = []
+        not_eligible: list[dict] = []
+
+        _already_progressed = {
+            StrategyStatus.IB_PAPER_ELIGIBLE.value, StrategyStatus.IB_PAPER_ACTIVE.value,
+            StrategyStatus.IB_PAPER_DEGRADED.value, StrategyStatus.IB_PAPER_PAUSED.value,
+            StrategyStatus.LIVE_READY.value,
+        }
+
+        for lc in shadow_lifecycles:
+            cid = lc.get("strategy_id")
+            if not cid:
+                continue
+            candidate = database.get_strategy_candidate(cid)
+            if not candidate or candidate.get("status") in _already_progressed:
+                continue
+
+            evaluated += 1
+            qualifies, reasons = ibkr_paper_pipeline.check_eligibility(candidate)
+
+            if qualifies:
+                eligible_ids.append(cid)
+                if dry_run:
+                    continue
+                database.set_strategy_candidate_status(cid, StrategyStatus.IB_PAPER_ELIGIBLE.value)
+                if not database.event_exists_today(cid, "IBKR_PAPER_ELIGIBLE"):
+                    database.save_candidate_event({
+                        "candidate_id": cid, "event_type": "IBKR_PAPER_ELIGIBLE",
+                        "reason": "Passed IBKR paper eligibility check",
+                        "metadata": {}, "job_id": job_id, "dry_run": False,
+                    })
+            else:
+                not_eligible.append({"id": cid, "reasons": reasons})
+
+        logger.info(
+            "IBKR paper eligibility: evaluated=%d eligible=%d dry_run=%s",
+            evaluated, len(eligible_ids), dry_run,
+        )
+        return {
+            "evaluated": evaluated, "eligible": len(eligible_ids), "eligible_ids": eligible_ids,
+            "not_eligible": len(not_eligible), "dry_run": dry_run,
+        }
+
+    # ── Step 12: IBKR Paper Order Generation ──────────────────────────────────
+
+    def _step_ibkr_paper_order_generation(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        if dry_run:
+            return {
+                "strategies": 0, "decisions_generated": 0, "errors": [],
+                "dry_run": True, "skipped_reason": "dry_run mode — no IBKR decisions generated",
+            }
+
+        try:
+            adapter, _svc = _get_ibkr_adapter_and_service()
+        except Exception as exc:
+            logger.warning("IBKR paper order generation skipped: %s", exc)
+            return {
+                "strategies": 0, "decisions_generated": 0, "errors": [],
+                "skipped": True, "skipped_reason": f"IBKR not configured: {exc}",
+            }
+
+        candidates = (
+            database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ELIGIBLE.value, limit=200, exclude_dry_run=True)
+            + database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ACTIVE.value, limit=200, exclude_dry_run=True)
+        )
+        trading_date = date.today().isoformat()
+        decisions_generated = 0
+        errors: list[str] = []
+
+        for candidate in candidates:
+            try:
+                decisions = ibkr_paper_pipeline.generate_decisions(candidate, adapter, trading_date=trading_date)
+                decisions_generated += sum(1 for d in decisions if d.get("status") == "generated")
+            except Exception as exc:
+                err = f"{candidate['id'][:8]}: {exc}"
+                errors.append(err)
+                logger.warning("[ibkr_paper_order_generation] %s", err)
+
+        logger.info(
+            "IBKR paper order generation: %d strategies, %d decisions generated, %d errors",
+            len(candidates), decisions_generated, len(errors),
+        )
+        return {
+            "strategies": len(candidates), "decisions_generated": decisions_generated,
+            "errors": errors, "dry_run": dry_run,
+        }
+
+    # ── Step 13: IBKR Paper Order Submission ──────────────────────────────────
+
+    def _step_ibkr_paper_order_submission(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        if dry_run:
+            return {
+                "submitted": 0, "evaluated": 0, "errors": [],
+                "dry_run": True, "skipped_reason": "dry_run mode — no IBKR orders submitted",
+            }
+
+        try:
+            adapter, svc = _get_ibkr_adapter_and_service()
+        except Exception as exc:
+            logger.warning("IBKR paper order submission skipped: %s", exc)
+            return {
+                "submitted": 0, "evaluated": 0, "errors": [],
+                "skipped": True, "skipped_reason": f"IBKR not configured: {exc}",
+            }
+
+        trading_date = date.today().isoformat()
+        pending = [
+            d for d in database.get_ibkr_paper_decisions(trading_date=trading_date, limit=500)
+            if d.get("status") == "generated"
+        ]
+        submitted = 0
+        errors: list[str] = []
+
+        for decision in pending:
+            try:
+                result = ibkr_paper_pipeline.submit_decision(decision, adapter, svc)
+                if result.get("submitted"):
+                    submitted += 1
+                elif result.get("reason") in ("gateway_unreachable", "not_authenticated"):
+                    strategy_id = decision["strategy_id"]
+                    state = database.get_ibkr_paper_strategy_state(strategy_id) or {}
+                    database.upsert_ibkr_paper_strategy_state(
+                        strategy_id,
+                        ibkr_order_error_count=int(state.get("ibkr_order_error_count", 0)) + 1,
+                    )
+            except Exception as exc:
+                err = f"{decision.get('strategy_id', '')[:8]}: {exc}"
+                errors.append(err)
+                logger.warning("[ibkr_paper_order_submission] %s", err)
+
+        logger.info(
+            "IBKR paper order submission: %d/%d submitted, %d errors",
+            submitted, len(pending), len(errors),
+        )
+        return {
+            "submitted": submitted, "evaluated": len(pending),
+            "errors": errors, "dry_run": dry_run,
+        }
+
+    # ── Step 14: IBKR Paper Sync ───────────────────────────────────────────────
+
+    def _step_ibkr_paper_sync(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        if dry_run:
+            return {"synced": False, "dry_run": True, "skipped_reason": "dry_run mode"}
+
+        try:
+            adapter, _svc = _get_ibkr_adapter_and_service()
+        except Exception as exc:
+            logger.warning("IBKR paper sync skipped: %s", exc)
+            return {"synced": False, "skipped": True, "skipped_reason": f"IBKR not configured: {exc}"}
+
+        result = ibkr_paper_pipeline.run_sync(adapter)
+        logger.info("IBKR paper sync: %s", result)
+        return {**result, "dry_run": dry_run}
+
+    # ── Step 15: IBKR Reconciliation ───────────────────────────────────────────
+
+    def _step_ibkr_reconciliation(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        if dry_run:
+            return {"strategies_evaluated": 0, "dry_run": True, "skipped_reason": "dry_run mode"}
+
+        try:
+            adapter, _svc = _get_ibkr_adapter_and_service()
+        except Exception as exc:
+            logger.warning("IBKR reconciliation skipped: %s", exc)
+            return {"strategies_evaluated": 0, "skipped": True, "skipped_reason": f"IBKR not configured: {exc}"}
+
+        from ..execution.reconciliation import ReconciliationService
+        account_report = ReconciliationService().run(adapter)
+
+        candidates = (
+            database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ELIGIBLE.value, limit=200, exclude_dry_run=True)
+            + database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ACTIVE.value, limit=200, exclude_dry_run=True)
+        )
+        clean = 0
+        failed_ids: list[str] = []
+
+        for candidate in candidates:
+            cid = candidate["id"]
+            result = ibkr_paper_pipeline.run_strategy_reconciliation(cid, adapter)
+
+            if result["status"] == "ok":
+                clean += 1
+                if not database.event_exists_today(cid, "IBKR_RECONCILIATION_PASSED"):
+                    state = database.get_ibkr_paper_strategy_state(cid) or {}
+                    database.upsert_ibkr_paper_strategy_state(
+                        cid,
+                        ibkr_reconciliation_clean_days=int(state.get("ibkr_reconciliation_clean_days", 0)) + 1,
+                    )
+                    database.save_candidate_event({
+                        "candidate_id": cid, "event_type": "IBKR_RECONCILIATION_PASSED",
+                        "reason": "Per-strategy IBKR position reconciliation clean",
+                        "metadata": {}, "job_id": job_id, "dry_run": False,
+                    })
+            else:
+                failed_ids.append(cid)
+                if candidate.get("status") != StrategyStatus.IB_PAPER_PAUSED.value:
+                    database.set_strategy_candidate_status(cid, StrategyStatus.IB_PAPER_PAUSED.value)
+                if not database.event_exists_today(cid, "IBKR_RECONCILIATION_FAILED"):
+                    database.save_candidate_event({
+                        "candidate_id": cid, "event_type": "IBKR_RECONCILIATION_FAILED",
+                        "reason": "Per-strategy IBKR position mismatch detected",
+                        "metadata": {"mismatches": result.get("mismatches", [])},
+                        "job_id": job_id, "dry_run": False,
+                    })
+
+        logger.info(
+            "IBKR reconciliation: account=%s clean=%d failed=%d",
+            account_report.status, clean, len(failed_ids),
+        )
+        return {
+            "account_status": account_report.status,
+            "account_critical_count": account_report.critical_count,
+            "strategies_evaluated": len(candidates), "clean": clean,
+            "failed": len(failed_ids), "failed_ids": failed_ids, "dry_run": dry_run,
+        }
+
+    # ── Step 16: IBKR Paper Performance Gate ──────────────────────────────────
+
+    def _step_ibkr_paper_performance_gate(self, job_id: str, context: dict) -> dict:
+        dry_run = context.get("__dry_run__", False)
+        candidates = (
+            database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ELIGIBLE.value, limit=200, exclude_dry_run=True)
+            + database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ACTIVE.value, limit=200, exclude_dry_run=True)
+        )
+        evaluated = 0
+        passed_ids: list[str] = []
+        failed_ids: list[str] = []
+
+        for candidate in candidates:
+            cid = candidate["id"]
+            if (
+                database.event_exists_today(cid, "IBKR_PAPER_GATE_PASSED")
+                or database.event_exists_today(cid, "IBKR_PAPER_GATE_FAILED")
+            ):
+                continue
+
+            evaluated += 1
+            qualifies, reasons, metrics = ibkr_paper_pipeline.evaluate_performance_gate(cid)
+
+            if dry_run:
+                (passed_ids if qualifies else failed_ids).append(cid)
+                continue
+
+            if qualifies:
+                passed_ids.append(cid)
+                if candidate.get("status") != StrategyStatus.IB_PAPER_ACTIVE.value:
+                    database.set_strategy_candidate_status(cid, StrategyStatus.IB_PAPER_ACTIVE.value)
+                database.save_candidate_event({
+                    "candidate_id": cid, "event_type": "IBKR_PAPER_GATE_PASSED",
+                    "reason": "IBKR paper performance gate passed", "metadata": metrics,
+                    "job_id": job_id, "dry_run": False,
+                })
+            else:
+                failed_ids.append(cid)
+                database.save_candidate_event({
+                    "candidate_id": cid, "event_type": "IBKR_PAPER_GATE_FAILED",
+                    "reason": "; ".join(reasons), "metadata": {**metrics, "reasons": reasons},
+                    "job_id": job_id, "dry_run": False,
+                })
+
+        logger.info(
+            "IBKR paper performance gate: evaluated=%d passed=%d failed=%d dry_run=%s",
+            evaluated, len(passed_ids), len(failed_ids), dry_run,
+        )
+        return {
+            "evaluated": evaluated, "passed": len(passed_ids), "failed": len(failed_ids),
+            "passed_ids": passed_ids, "failed_ids": failed_ids, "dry_run": dry_run,
+        }
+
+    # ── Step 17: Live Readiness Evaluation ─────────────────────────────────────
+
     def _build_readiness_metrics(self, candidate: dict, shadow_session: dict | None) -> dict:
         train_m = _parse_json(candidate.get("train_metrics")) or {}
         oos_m   = _parse_json(candidate.get("oos_metrics"))   or {}
@@ -1508,6 +1885,24 @@ class PipelineOrchestrator:
             "violation_count":      unresolved_violations,
             "cost_adjusted_net_pnl": cost_adjusted_net_pnl,
             "operator_approved":    False,  # never auto-set — requires a human
+            # Informational only — LiveReadinessStage's 14-stage enum is not
+            # extended with a dedicated IBKR-paper stage in this PR (kept low
+            # blast radius); the *gating* already happened via the IB_PAPER_PAUSED/
+            # DEGRADED lifecycle-state block above and ibkr_paper_performance_gate.
+            **self._ibkr_readiness_metrics(candidate["id"]),
+        }
+
+    @staticmethod
+    def _ibkr_readiness_metrics(strategy_id: str) -> dict:
+        state = database.get_ibkr_paper_strategy_state(strategy_id) or {}
+        return {
+            "ibkr_paper_days":               int(state.get("ibkr_paper_days", 0)),
+            "ibkr_paper_trades":             int(state.get("ibkr_paper_trades", 0)),
+            "ibkr_paper_net_pnl":            float(state.get("ibkr_paper_net_pnl", 0.0)),
+            "ibkr_paper_sharpe":             float(state.get("ibkr_paper_sharpe", 0.0)),
+            "ibkr_paper_max_drawdown":       float(state.get("ibkr_paper_max_drawdown", 0.0)),
+            "ibkr_reconciliation_clean_days": int(state.get("ibkr_reconciliation_clean_days", 0)),
+            "ibkr_order_error_count":        int(state.get("ibkr_order_error_count", 0)),
         }
 
     def _step_live_readiness_evaluation(self, job_id: str, context: dict) -> dict:
@@ -1560,6 +1955,30 @@ class PipelineOrchestrator:
                         "event_type":   "LIVE_READINESS_BLOCKED",
                         "reason":       f"Blocked — shadow lifecycle state is {lifecycle_state}",
                         "metadata":     {"blocking_stage": "shadow_decay", "lifecycle_state": lifecycle_state},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+                continue
+
+            # A strategy whose IBKR paper trading failed reconciliation (or was
+            # otherwise flagged degraded) must never reach LIVE_READY either —
+            # same defensive, persisted-state pattern as the shadow-decay guard
+            # above, independent of same-run step ordering.
+            candidate_status = candidate.get("status")
+            if candidate_status in (
+                StrategyStatus.IB_PAPER_PAUSED.value, StrategyStatus.IB_PAPER_DEGRADED.value,
+            ):
+                blocked += 1
+                blocked_info.append({
+                    "id": strategy_id, "blocking_stage": "ibkr_paper",
+                    "recommendations": [f"IBKR paper status is {candidate_status} — resolve before live-readiness re-evaluation"],
+                })
+                if not dry_run and not database.event_exists_today(strategy_id, "LIVE_READINESS_BLOCKED"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id,
+                        "event_type":   "LIVE_READINESS_BLOCKED",
+                        "reason":       f"Blocked — IBKR paper status is {candidate_status}",
+                        "metadata":     {"blocking_stage": "ibkr_paper", "candidate_status": candidate_status},
                         "job_id":       job_id,
                         "dry_run":      False,
                     })
@@ -1799,6 +2218,12 @@ class PipelineOrchestrator:
         shadow_create_ctx = context.get("shadow_session_creation", {})
         shadow_step_ctx   = context.get("shadow_trading_step", {})
         shadow_decay_ctx  = context.get("shadow_decay_check", {})
+        ibkr_elig_ctx     = context.get("ibkr_paper_eligibility_check", {})
+        ibkr_gen_ctx      = context.get("ibkr_paper_order_generation", {})
+        ibkr_sub_ctx      = context.get("ibkr_paper_order_submission", {})
+        ibkr_sync_ctx     = context.get("ibkr_paper_sync", {})
+        ibkr_recon_ctx    = context.get("ibkr_reconciliation", {})
+        ibkr_gate_ctx     = context.get("ibkr_paper_performance_gate", {})
         readiness_ctx     = context.get("live_readiness_evaluation", {})
         lifecycle_ctx     = context.get("lifecycle_transition", {})
         decay_ctx    = context.get("decay_check", {})
@@ -1822,6 +2247,8 @@ class PipelineOrchestrator:
         pt_errors = pt_ctx.get("errors", [])
         error_log.extend(pt_errors)
         error_log.extend(shadow_step_ctx.get("errors", []))
+        error_log.extend(ibkr_gen_ctx.get("errors", []))
+        error_log.extend(ibkr_sub_ctx.get("errors", []))
 
         summary = {
             "pipeline_steps":        len(PIPELINE_STEPS),
@@ -1840,6 +2267,14 @@ class PipelineOrchestrator:
             "shadow_sessions_updated": shadow_step_ctx.get("sessions_updated", 0),
             "shadow_sessions_degraded": shadow_decay_ctx.get("degraded", 0),
             "shadow_sessions_ok":      shadow_decay_ctx.get("ok", 0),
+            "ibkr_paper_eligible":     ibkr_elig_ctx.get("eligible", 0),
+            "ibkr_decisions_generated": ibkr_gen_ctx.get("decisions_generated", 0),
+            "ibkr_orders_submitted":   ibkr_sub_ctx.get("submitted", 0),
+            "ibkr_sync_ok":            bool(ibkr_sync_ctx.get("synced", False)),
+            "ibkr_reconciliation_clean": ibkr_recon_ctx.get("clean", 0),
+            "ibkr_reconciliation_failed": ibkr_recon_ctx.get("failed", 0),
+            "ibkr_paper_gate_passed":  ibkr_gate_ctx.get("passed", 0),
+            "ibkr_paper_gate_failed":  ibkr_gate_ctx.get("failed", 0),
             "live_readiness_approved": readiness_ctx.get("approved", 0),
             "live_readiness_blocked":  readiness_ctx.get("blocked", 0),
             "awaiting_operator_signoff": awaiting_signoff,

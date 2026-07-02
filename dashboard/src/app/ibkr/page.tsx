@@ -98,7 +98,295 @@ const ORDER_STATUS_STYLE: Record<string, string> = {
   rejected:  'bg-red-900 text-red-300',
 }
 
+// ── Autonomous IBKR Paper Trading tab (Phase 4.8) ──────────────────────────────
+
+interface IBKRPaperDecision {
+  id: string; strategy_id: string; trading_date: string; symbol: string
+  signal: string; status: string; reason: string; quantity: number
+  estimated_price: number; order_side: string | null; created_at: string
+}
+interface IBKRPaperOrder {
+  id: string; strategy_id: string; symbol: string; status: string
+  broker_order_id: string; submitted_at: string; trading_date: string
+}
+interface IBKRPaperStrategyState {
+  strategy_id: string; ibkr_paper_days: number; ibkr_paper_trades: number
+  ibkr_paper_net_pnl: number; ibkr_paper_sharpe: number; ibkr_paper_max_drawdown: number
+  ibkr_reconciliation_clean_days: number; ibkr_order_error_count: number
+}
+interface IBKRPaperStrategy {
+  id: string; name: string; status: string; universe: string
+  state: IBKRPaperStrategyState | Record<string, never>
+  unresolved_warnings: Array<{ warning_type: string; symbol: string; severity: string; details: string }>
+}
+interface IBKRStatus {
+  connected: boolean; authenticated: boolean; account_id: string; live_trading_enabled: boolean
+}
+interface KillSwitch { enabled: boolean; reason?: string }
+interface AccountSnapshot {
+  equity: number; cash: number; positions: Array<{ symbol: string; quantity: number; market_value: number }>
+  snapshot_at: string
+}
+
+function maskAccountId(id: string): string {
+  if (!id || id.length < 5) return id || '—'
+  return `${id.slice(0, 2)}${'•'.repeat(Math.max(0, id.length - 4))}${id.slice(-2)}`
+}
+
+const STATUS_BADGE: Record<string, string> = {
+  IB_PAPER_ELIGIBLE: 'bg-blue-900 text-blue-200',
+  IB_PAPER_ACTIVE:   'bg-emerald-900 text-emerald-200',
+  IB_PAPER_DEGRADED: 'bg-yellow-900 text-yellow-200',
+  IB_PAPER_PAUSED:   'bg-red-900 text-red-200',
+}
+
+function IBKRAutonomousPaperTab() {
+  const [status, setStatus] = useState<IBKRStatus | null>(null)
+  const [killSwitch, setKillSwitch] = useState<KillSwitch | null>(null)
+  const [strategies, setStrategies] = useState<IBKRPaperStrategy[]>([])
+  const [decisions, setDecisions] = useState<IBKRPaperDecision[]>([])
+  const [orders, setOrders] = useState<IBKRPaperOrder[]>([])
+  const [snapshot, setSnapshot] = useState<AccountSnapshot | null>(null)
+  const [loading, setLoading] = useState(true)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const today = new Date().toISOString().slice(0, 10)
+      const [s, ks, strat, dec, ord, snap] = await Promise.all([
+        fetch(`${API}/api/ibkr/status`).then(r => r.json()).catch(() => null),
+        fetch(`${API}/api/safety/kill-switch`).then(r => r.json()).catch(() => null),
+        fetch(`${API}/api/ibkr/paper/strategies`).then(r => r.json()).catch(() => ({ strategies: [] })),
+        fetch(`${API}/api/ibkr/paper/decisions?trading_date=${today}&limit=50`).then(r => r.json()).catch(() => ({ decisions: [] })),
+        fetch(`${API}/api/ibkr/paper/orders?limit=50`).then(r => r.json()).catch(() => ({ orders: [] })),
+        fetch(`${API}/api/ibkr/paper/account-snapshot`).then(r => r.json()).catch(() => ({ snapshot: null })),
+      ])
+      setStatus(s)
+      setKillSwitch(ks)
+      setStrategies(strat.strategies || [])
+      setDecisions(dec.decisions || [])
+      setOrders(ord.orders || [])
+      setSnapshot(snap.snapshot || null)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    load()
+    const interval = setInterval(load, 30_000)
+    return () => clearInterval(interval)
+  }, [load])
+
+  const pausedStrategies = strategies.filter(s => s.status === 'IB_PAPER_PAUSED')
+
+  return (
+    <div className="space-y-6">
+      {/* Warning banner */}
+      <div className="bg-yellow-950/40 border border-yellow-800 rounded-lg p-3 text-yellow-300 text-xs">
+        IBKR paper trading uses simulated fills in a broker <strong>paper</strong> account.
+        Real-money execution remains fully disabled — <code>IBKRLiveBrokerAdapter</code> rejects every order.
+      </div>
+
+      {/* Top status row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Gateway</div>
+          <div className="flex items-center mt-1">
+            <StatusDot ok={!!status?.connected} />
+            <span className="text-gray-200 text-sm">{status?.connected ? 'Connected' : 'Disconnected'}</span>
+          </div>
+        </div>
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Authenticated</div>
+          <div className="flex items-center mt-1">
+            <StatusDot ok={!!status?.authenticated} />
+            <span className="text-gray-200 text-sm">
+              {status?.authenticated ? 'Yes' : 'Manual login required'}
+            </span>
+          </div>
+        </div>
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Paper Account</div>
+          <div className="text-gray-200 text-sm mt-1 font-mono">{maskAccountId(status?.account_id || '')}</div>
+        </div>
+        <div className={`rounded-lg p-3 border ${killSwitch?.enabled ? 'bg-red-950 border-red-700' : 'bg-gray-800 border-gray-700'}`}>
+          <div className="text-gray-500 text-xs">Kill Switch</div>
+          <div className={`text-sm mt-1 font-semibold ${killSwitch?.enabled ? 'text-red-300' : 'text-emerald-400'}`}>
+            {killSwitch?.enabled ? 'ENABLED — trading blocked' : 'Disabled'}
+          </div>
+        </div>
+      </div>
+
+      {/* Account equity/cash */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Equity</div>
+          <div className="text-gray-100 text-lg font-semibold mt-1">{fmtM(snapshot?.equity)}</div>
+        </div>
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Cash</div>
+          <div className="text-gray-100 text-lg font-semibold mt-1">{fmtM(snapshot?.cash)}</div>
+        </div>
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Positions</div>
+          <div className="text-gray-100 text-lg font-semibold mt-1">{snapshot?.positions?.length ?? 0}</div>
+        </div>
+        <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
+          <div className="text-gray-500 text-xs">Last Sync</div>
+          <div className="text-gray-300 text-xs mt-1">{snapshot?.snapshot_at ? new Date(snapshot.snapshot_at).toLocaleTimeString() : '—'}</div>
+        </div>
+      </div>
+
+      {pausedStrategies.length > 0 && (
+        <div className="bg-red-950/40 border border-red-800 rounded-lg p-3">
+          <div className="text-red-300 text-sm font-semibold mb-1">
+            {pausedStrategies.length} strategy(ies) paused due to reconciliation mismatch
+          </div>
+          {pausedStrategies.map(s => (
+            <div key={s.id} className="text-red-300 text-xs">
+              {s.name} — {s.unresolved_warnings.map(w => w.details).join('; ') || 'see reconciliation log'}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Active strategies */}
+      <div className="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+        <div className="px-4 py-2 border-b border-gray-700 text-gray-300 text-sm font-semibold">
+          IBKR Paper Strategies ({strategies.length})
+        </div>
+        <table className="w-full text-xs">
+          <thead className="bg-gray-900 text-gray-500">
+            <tr>
+              <th className="text-left px-3 py-2">Strategy</th>
+              <th className="text-left px-3 py-2">Status</th>
+              <th className="text-right px-3 py-2">Days</th>
+              <th className="text-right px-3 py-2">Trades</th>
+              <th className="text-right px-3 py-2">Net PnL</th>
+              <th className="text-right px-3 py-2">Sharpe</th>
+              <th className="text-right px-3 py-2">Clean Recon Days</th>
+              <th className="text-right px-3 py-2">Order Errors</th>
+            </tr>
+          </thead>
+          <tbody>
+            {strategies.length === 0 && (
+              <tr><td colSpan={8} className="px-3 py-4 text-center text-gray-600">
+                {loading ? 'Loading…' : 'No strategies in IBKR paper trading yet'}
+              </td></tr>
+            )}
+            {strategies.map(s => (
+              <tr key={s.id} className="border-t border-gray-750">
+                <td className="px-3 py-2 text-gray-200">{s.name}</td>
+                <td className="px-3 py-2">
+                  <span className={`px-2 py-0.5 rounded text-xs ${STATUS_BADGE[s.status] || 'bg-gray-700 text-gray-300'}`}>
+                    {s.status}
+                  </span>
+                </td>
+                <td className="px-3 py-2 text-right text-gray-300">{s.state.ibkr_paper_days ?? 0}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{s.state.ibkr_paper_trades ?? 0}</td>
+                <td className={`px-3 py-2 text-right ${pnlColor(s.state.ibkr_paper_net_pnl)}`}>{fmt(s.state.ibkr_paper_net_pnl)}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{fmt(s.state.ibkr_paper_sharpe)}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{s.state.ibkr_reconciliation_clean_days ?? 0}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{s.state.ibkr_order_error_count ?? 0}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Today's decisions */}
+      <div className="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+        <div className="px-4 py-2 border-b border-gray-700 text-gray-300 text-sm font-semibold">
+          Today&apos;s Decisions ({decisions.length})
+        </div>
+        <table className="w-full text-xs">
+          <thead className="bg-gray-900 text-gray-500">
+            <tr>
+              <th className="text-left px-3 py-2">Symbol</th>
+              <th className="text-left px-3 py-2">Signal</th>
+              <th className="text-left px-3 py-2">Status</th>
+              <th className="text-right px-3 py-2">Qty</th>
+              <th className="text-right px-3 py-2">Est. Price</th>
+              <th className="text-left px-3 py-2">Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {decisions.length === 0 && (
+              <tr><td colSpan={6} className="px-3 py-4 text-center text-gray-600">No decisions recorded today</td></tr>
+            )}
+            {decisions.map(d => (
+              <tr key={d.id} className="border-t border-gray-750">
+                <td className="px-3 py-2 text-gray-200">{d.symbol || '—'}</td>
+                <td className="px-3 py-2"><span className={`px-2 py-0.5 rounded text-xs ${SIDE_STYLE[d.signal] || 'bg-gray-700 text-gray-300'}`}>{d.signal}</span></td>
+                <td className="px-3 py-2 text-gray-300">{d.status}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{d.quantity || '—'}</td>
+                <td className="px-3 py-2 text-right text-gray-300">{d.estimated_price ? fmt(d.estimated_price) : '—'}</td>
+                <td className="px-3 py-2 text-gray-500 truncate max-w-xs">{d.reason}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Submitted orders */}
+      <div className="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+        <div className="px-4 py-2 border-b border-gray-700 text-gray-300 text-sm font-semibold">
+          Submitted Orders ({orders.length})
+        </div>
+        <table className="w-full text-xs">
+          <thead className="bg-gray-900 text-gray-500">
+            <tr>
+              <th className="text-left px-3 py-2">Symbol</th>
+              <th className="text-left px-3 py-2">Status</th>
+              <th className="text-left px-3 py-2">Broker Order ID</th>
+              <th className="text-left px-3 py-2">Submitted</th>
+            </tr>
+          </thead>
+          <tbody>
+            {orders.length === 0 && (
+              <tr><td colSpan={4} className="px-3 py-4 text-center text-gray-600">No orders submitted yet</td></tr>
+            )}
+            {orders.map(o => (
+              <tr key={o.id} className="border-t border-gray-750">
+                <td className="px-3 py-2 text-gray-200">{o.symbol}</td>
+                <td className="px-3 py-2">
+                  <span className={`px-2 py-0.5 rounded text-xs ${ORDER_STATUS_STYLE[o.status] || 'bg-gray-700 text-gray-300'}`}>{o.status}</span>
+                </td>
+                <td className="px-3 py-2 text-gray-500 font-mono">{o.broker_order_id || '—'}</td>
+                <td className="px-3 py-2 text-gray-500">{new Date(o.submitted_at).toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Positions from latest snapshot */}
+      {snapshot && snapshot.positions.length > 0 && (
+        <div className="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+          <div className="px-4 py-2 border-b border-gray-700 text-gray-300 text-sm font-semibold">Positions</div>
+          <table className="w-full text-xs">
+            <thead className="bg-gray-900 text-gray-500">
+              <tr><th className="text-left px-3 py-2">Symbol</th><th className="text-right px-3 py-2">Qty</th><th className="text-right px-3 py-2">Market Value</th></tr>
+            </thead>
+            <tbody>
+              {snapshot.positions.map(p => (
+                <tr key={p.symbol} className="border-t border-gray-750">
+                  <td className="px-3 py-2 text-gray-200">{p.symbol}</td>
+                  <td className="px-3 py-2 text-right text-gray-300">{p.quantity}</td>
+                  <td className="px-3 py-2 text-right text-gray-300">{fmtM(p.market_value)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function IBKRPage() {
+  const [activeTab, setActiveTab] = useState<'manual' | 'autonomous'>('autonomous')
   const [health, setHealth] = useState<Health | null>(null)
   const [account, setAccount] = useState<AccountInfo | null>(null)
   const [pnl, setPnl] = useState<PnL | null>(null)
@@ -319,6 +607,30 @@ export default function IBKRPage() {
           </button>
         </div>
       </div>
+
+      {/* Tabs */}
+      <div className="flex gap-1 border-b border-gray-800">
+        {([
+          { id: 'manual', label: 'Connection & Manual Test' },
+          { id: 'autonomous', label: 'Autonomous Paper Trading' },
+        ] as const).map(t => (
+          <button
+            key={t.id}
+            onClick={() => setActiveTab(t.id)}
+            className={`text-xs px-3 py-1.5 -mb-px border-b transition-colors ${
+              activeTab === t.id
+                ? 'border-blue-500 text-blue-300'
+                : 'border-transparent text-gray-500 hover:text-gray-300'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'autonomous' && <IBKRAutonomousPaperTab />}
+
+      <div style={{ display: activeTab === 'manual' ? 'block' : 'none' }} className="space-y-6">
 
       {/* Gateway health */}
       <div className={`rounded-xl p-4 border ${
@@ -725,6 +1037,7 @@ export default function IBKRPage() {
           )}
         </>
       )}
+      </div>
     </div>
   )
 }

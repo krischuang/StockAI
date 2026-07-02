@@ -15,6 +15,13 @@ class StrategyStatus(str, Enum):
     PASSED_WITH_WARNINGS    = "PASSED_WITH_WARNINGS"
     PAPER_TRADING_CANDIDATE = "PAPER_TRADING_CANDIDATE"
     PAPER_TRADING           = "PAPER_TRADING"
+    # IBKR paper-account trading (Phase 4.8) — sits between internal paper/shadow
+    # and LIVE_READY. See autonomous/orchestrator.py module docstring for the
+    # full status-mapping rationale (no new AutonomousLifecycleManager state).
+    IB_PAPER_ELIGIBLE       = "IB_PAPER_ELIGIBLE"   # passed ibkr_paper_eligibility_check
+    IB_PAPER_ACTIVE         = "IB_PAPER_ACTIVE"     # passed ibkr_paper_performance_gate
+    IB_PAPER_DEGRADED       = "IB_PAPER_DEGRADED"   # ibkr metrics degraded
+    IB_PAPER_PAUSED         = "IB_PAPER_PAUSED"     # reconciliation failed / repeated order errors
     LIVE_READY              = "LIVE_READY"
 
 

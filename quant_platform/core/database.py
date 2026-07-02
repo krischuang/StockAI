@@ -35,6 +35,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
         _upgrade_schema_hygiene_v1(conn)
+        _upgrade_schema_ibkr_paper_v1(conn)
 
 
 @contextmanager
@@ -2835,18 +2836,33 @@ def save_reconciliation_warning(
     system_value: str = "",
     ibkr_value: str = "",
     details: str = "",
+    strategy_id: str | None = None,
 ) -> str:
     wid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
             """INSERT INTO reconciliation_warnings
                (id, run_id, warning_type, severity, symbol, system_value,
-                ibkr_value, details, resolved, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                ibkr_value, details, resolved, created_at, strategy_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
             (wid, run_id, warning_type, severity, symbol, system_value,
-             ibkr_value, details, datetime.utcnow().isoformat()),
+             ibkr_value, details, datetime.utcnow().isoformat(), strategy_id),
         )
     return wid
+
+
+def get_reconciliation_warnings_for_strategy(strategy_id: str, unresolved_only: bool = True, limit: int = 50) -> list[dict]:
+    with _connect() as conn:
+        conditions = ["strategy_id=?"]
+        params: list = [strategy_id]
+        if unresolved_only:
+            conditions.append("resolved=0")
+        where = " AND ".join(conditions)
+        rows = conn.execute(
+            f"SELECT * FROM reconciliation_warnings WHERE {where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 def get_reconciliation_runs(limit: int = 20) -> list[dict]:
@@ -3916,6 +3932,299 @@ def _upgrade_schema_hygiene_v1(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "strategy_candidates", "dry_run",               "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "strategy_candidates", "source_autonomous_job_id", "TEXT")
     _add_column_if_missing(conn, "strategy_candidates", "source_run_type",        "TEXT")
+
+
+def _upgrade_schema_ibkr_paper_v1(conn: sqlite3.Connection) -> None:
+    """
+    Phase 4.8 — strategy-aware IBKR paper trading operational layer.
+
+    All new tables. One additive column on the existing reconciliation_warnings
+    table (NULL = account-level, as before; populated = attributable to one
+    strategy under the documented single-strategy-per-symbol assumption).
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ibkr_paper_decisions (
+            id                TEXT PRIMARY KEY,
+            strategy_id       TEXT NOT NULL,
+            trading_date      TEXT NOT NULL,
+            symbol            TEXT NOT NULL,
+            signal            TEXT NOT NULL,
+            signal_version    TEXT NOT NULL DEFAULT '1',
+            target_position   REAL NOT NULL DEFAULT 0,
+            current_position  REAL NOT NULL DEFAULT 0,
+            order_side        TEXT,
+            quantity          REAL NOT NULL DEFAULT 0,
+            estimated_price   REAL NOT NULL DEFAULT 0,
+            risk_result       TEXT NOT NULL DEFAULT '{}',
+            status            TEXT NOT NULL DEFAULT 'generated',
+            reason            TEXT NOT NULL DEFAULT '',
+            idempotency_key   TEXT NOT NULL UNIQUE,
+            created_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ibkr_decisions_strategy
+            ON ibkr_paper_decisions(strategy_id, trading_date);
+
+        -- Strategy-linked order tracking (separate from the account-wide
+        -- execution_audit table, which has no strategy/trading_date semantics).
+        CREATE TABLE IF NOT EXISTS ibkr_paper_orders (
+            id                TEXT PRIMARY KEY,
+            decision_id       TEXT NOT NULL,
+            strategy_id       TEXT NOT NULL,
+            trading_date      TEXT NOT NULL,
+            symbol            TEXT NOT NULL,
+            signal_version    TEXT NOT NULL DEFAULT '1',
+            broker_order_id   TEXT NOT NULL DEFAULT '',
+            local_order_id    TEXT NOT NULL,
+            status            TEXT NOT NULL DEFAULT 'submitted',
+            submitted_at      TEXT NOT NULL,
+            raw_response      TEXT NOT NULL DEFAULT '{}',
+            UNIQUE(strategy_id, symbol, trading_date, signal_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ibkr_paper_orders_strategy
+            ON ibkr_paper_orders(strategy_id, trading_date);
+
+        -- Immutable, append-only broker-state snapshots (written by ibkr_paper_sync).
+        CREATE TABLE IF NOT EXISTS ibkr_account_snapshots (
+            id                TEXT PRIMARY KEY,
+            snapshot_at       TEXT NOT NULL,
+            account_id        TEXT NOT NULL DEFAULT '',
+            equity            REAL NOT NULL DEFAULT 0,
+            cash              REAL NOT NULL DEFAULT 0,
+            positions         TEXT NOT NULL DEFAULT '[]',
+            open_orders_count INTEGER NOT NULL DEFAULT 0,
+            raw               TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_ibkr_snapshots_ts
+            ON ibkr_account_snapshots(snapshot_at DESC);
+
+        -- One row per strategy — incrementally updated running counters consumed
+        -- by ibkr_paper_performance_gate (no recompute-from-scratch each run).
+        CREATE TABLE IF NOT EXISTS ibkr_paper_strategy_state (
+            strategy_id                 TEXT PRIMARY KEY,
+            ibkr_paper_days             INTEGER NOT NULL DEFAULT 0,
+            ibkr_paper_trades           INTEGER NOT NULL DEFAULT 0,
+            ibkr_paper_net_pnl          REAL NOT NULL DEFAULT 0,
+            ibkr_paper_sharpe           REAL NOT NULL DEFAULT 0,
+            ibkr_paper_max_drawdown     REAL NOT NULL DEFAULT 0,
+            ibkr_reconciliation_clean_days INTEGER NOT NULL DEFAULT 0,
+            ibkr_order_error_count      INTEGER NOT NULL DEFAULT 0,
+            ibkr_fill_slippage_bps      REAL NOT NULL DEFAULT 0,
+            updated_at                  TEXT
+        );
+    """)
+    _add_column_if_missing(conn, "reconciliation_warnings", "strategy_id", "TEXT")
+
+
+# ── IBKR paper decisions ──────────────────────────────────────────────────────
+
+def save_ibkr_paper_decision(data: dict) -> str:
+    """INSERT OR IGNORE on idempotency_key — returns the (possibly pre-existing) id."""
+    did = data.get("id") or str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO ibkr_paper_decisions
+               (id, strategy_id, trading_date, symbol, signal, signal_version,
+                target_position, current_position, order_side, quantity,
+                estimated_price, risk_result, status, reason, idempotency_key, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                did, data["strategy_id"], data["trading_date"], data["symbol"],
+                data["signal"], data.get("signal_version", "1"),
+                data.get("target_position", 0), data.get("current_position", 0),
+                data.get("order_side"), data.get("quantity", 0),
+                data.get("estimated_price", 0),
+                json.dumps(data.get("risk_result", {})),
+                data.get("status", "generated"), data.get("reason", ""),
+                data["idempotency_key"], datetime.utcnow().isoformat(),
+            ),
+        )
+        row = conn.execute(
+            "SELECT id FROM ibkr_paper_decisions WHERE idempotency_key=?",
+            (data["idempotency_key"],),
+        ).fetchone()
+    return row["id"] if row else did
+
+
+def get_ibkr_paper_decision_by_key(idempotency_key: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ibkr_paper_decisions WHERE idempotency_key=?", (idempotency_key,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def update_ibkr_paper_decision(decision_id: str, **fields) -> None:
+    if not fields:
+        return
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(
+            f"UPDATE ibkr_paper_decisions SET {set_clause} WHERE id=?",
+            list(fields.values()) + [decision_id],
+        )
+
+
+def get_ibkr_paper_decisions(
+    strategy_id: str | None = None, trading_date: str | None = None, limit: int = 200
+) -> list[dict]:
+    conditions, params = [], []
+    if strategy_id:
+        conditions.append("strategy_id=?"); params.append(strategy_id)
+    if trading_date:
+        conditions.append("trading_date=?"); params.append(trading_date)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM ibkr_paper_decisions {where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── IBKR paper orders (strategy-linked) ───────────────────────────────────────
+
+def save_ibkr_paper_order(data: dict) -> str | None:
+    """
+    INSERT with the (strategy_id, symbol, trading_date, signal_version) UNIQUE
+    constraint as the hard duplicate-order guard. Returns None if a matching
+    order already existed (duplicate submission blocked at the DB level).
+    """
+    oid = data.get("id") or str(uuid.uuid4())
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT id FROM ibkr_paper_orders WHERE strategy_id=? AND symbol=? "
+            "AND trading_date=? AND signal_version=?",
+            (data["strategy_id"], data["symbol"], data["trading_date"], data.get("signal_version", "1")),
+        ).fetchone()
+        if existing:
+            return None
+        conn.execute(
+            """INSERT INTO ibkr_paper_orders
+               (id, decision_id, strategy_id, trading_date, symbol, signal_version,
+                broker_order_id, local_order_id, status, submitted_at, raw_response)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                oid, data["decision_id"], data["strategy_id"], data["trading_date"],
+                data["symbol"], data.get("signal_version", "1"),
+                data.get("broker_order_id", ""), data["local_order_id"],
+                data.get("status", "submitted"), datetime.utcnow().isoformat(),
+                json.dumps(data.get("raw_response", {})),
+            ),
+        )
+    return oid
+
+
+def get_ibkr_paper_order(strategy_id: str, symbol: str, trading_date: str, signal_version: str = "1") -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ibkr_paper_orders WHERE strategy_id=? AND symbol=? "
+            "AND trading_date=? AND signal_version=?",
+            (strategy_id, symbol, trading_date, signal_version),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_ibkr_paper_orders(strategy_id: str | None = None, status: str | None = None, limit: int = 200) -> list[dict]:
+    conditions, params = [], []
+    if strategy_id:
+        conditions.append("strategy_id=?"); params.append(strategy_id)
+    if status:
+        conditions.append("status=?"); params.append(status)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM ibkr_paper_orders {where} ORDER BY submitted_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def update_ibkr_paper_order_status(order_id: str, status: str, raw_response: dict | None = None) -> None:
+    with _connect() as conn:
+        if raw_response is not None:
+            conn.execute(
+                "UPDATE ibkr_paper_orders SET status=?, raw_response=? WHERE id=?",
+                (status, json.dumps(raw_response), order_id),
+            )
+        else:
+            conn.execute("UPDATE ibkr_paper_orders SET status=? WHERE id=?", (status, order_id))
+
+
+# ── IBKR account snapshots (immutable) ────────────────────────────────────────
+
+def save_ibkr_account_snapshot(data: dict) -> str:
+    sid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO ibkr_account_snapshots
+               (id, snapshot_at, account_id, equity, cash, positions, open_orders_count, raw)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                sid, datetime.utcnow().isoformat(), data.get("account_id", ""),
+                data.get("equity", 0), data.get("cash", 0),
+                json.dumps(data.get("positions", [])),
+                data.get("open_orders_count", 0),
+                json.dumps(data.get("raw", {})),
+            ),
+        )
+    return sid
+
+
+def get_latest_ibkr_account_snapshot() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ibkr_account_snapshots ORDER BY snapshot_at DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_ibkr_account_snapshots(limit: int = 100) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ibkr_account_snapshots ORDER BY snapshot_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── IBKR paper strategy state (running counters) ──────────────────────────────
+
+def get_ibkr_paper_strategy_state(strategy_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ibkr_paper_strategy_state WHERE strategy_id=?", (strategy_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def upsert_ibkr_paper_strategy_state(strategy_id: str, **fields) -> None:
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT strategy_id FROM ibkr_paper_strategy_state WHERE strategy_id=?", (strategy_id,)
+        ).fetchone()
+        if existing:
+            if fields:
+                set_clause = ", ".join(f"{k}=?" for k in fields)
+                conn.execute(
+                    f"UPDATE ibkr_paper_strategy_state SET {set_clause}, updated_at=? WHERE strategy_id=?",
+                    list(fields.values()) + [now, strategy_id],
+                )
+        else:
+            cols = ["strategy_id", "updated_at"] + list(fields.keys())
+            vals = [strategy_id, now] + list(fields.values())
+            ph = ", ".join("?" * len(cols))
+            conn.execute(
+                f"INSERT INTO ibkr_paper_strategy_state ({', '.join(cols)}) VALUES ({ph})",
+                vals,
+            )
+
+
+def get_all_ibkr_paper_strategy_states(limit: int = 200) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ibkr_paper_strategy_state ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 # ── Schedule config ───────────────────────────────────────────────────────────
