@@ -34,6 +34,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_pt_v1(conn)
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
+        _upgrade_schema_autonomous_os_v3(conn)
         _upgrade_schema_hygiene_v1(conn)
         _upgrade_schema_ibkr_paper_v1(conn)
 
@@ -3932,6 +3933,11 @@ def _upgrade_schema_hygiene_v1(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "strategy_candidates", "dry_run",               "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "strategy_candidates", "source_autonomous_job_id", "TEXT")
     _add_column_if_missing(conn, "strategy_candidates", "source_run_type",        "TEXT")
+
+
+def _upgrade_schema_autonomous_os_v3(conn: sqlite3.Connection) -> None:
+    """Full autonomous lifecycle — configurable strategy-generation volume per schedule."""
+    _add_column_if_missing(conn, "autonomous_schedule_config", "n_strategies_default", "INTEGER NOT NULL DEFAULT 100")
 
 
 def _upgrade_schema_ibkr_paper_v1(conn: sqlite3.Connection) -> None:

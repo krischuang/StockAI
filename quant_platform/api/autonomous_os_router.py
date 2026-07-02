@@ -42,6 +42,7 @@ from pydantic import BaseModel
 from typing import Optional
 
 from ..autonomous.orchestrator import (
+    DEFAULT_N_STRATEGIES,
     DEFAULT_THRESHOLDS,
     PIPELINE_STEPS,
     PipelineOrchestrator,
@@ -63,7 +64,7 @@ _background_task: asyncio.Task | None = None
 # ── Request models ────────────────────────────────────────────────────────────
 
 class RunOnceRequest(BaseModel):
-    n_strategies:            int   = 20
+    n_strategies:            int   = DEFAULT_N_STRATEGIES
     min_oos_sharpe:          float = DEFAULT_THRESHOLDS["min_oos_sharpe"]
     max_drawdown:            float = DEFAULT_THRESHOLDS["max_drawdown"]
     min_profit_factor:       float = DEFAULT_THRESHOLDS["min_profit_factor"]
@@ -88,6 +89,7 @@ class ScheduleUpdateRequest(BaseModel):
     allow_weekends:   Optional[int]   = None  # 0 or 1
     dry_run_default:  Optional[int]   = None  # 0 or 1
     max_runtime_minutes: Optional[int] = None
+    n_strategies_default: Optional[int] = None
 
 
 class ThresholdUpdateRequest(BaseModel):

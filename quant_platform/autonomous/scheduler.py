@@ -312,7 +312,8 @@ class AutonomousScheduler:
         )
 
         try:
-            orchestrator = PipelineOrchestrator(dry_run=dry_run)
+            n_strategies = int(database.get_schedule_config().get("n_strategies_default") or 100)
+            orchestrator = PipelineOrchestrator(dry_run=dry_run, n_strategies=n_strategies)
             # run_once() creates its own job record and sets _running_job_id
             # internally; it also clears it when done.  We rely on that for
             # the actual job_id; our placeholder is superseded immediately.
