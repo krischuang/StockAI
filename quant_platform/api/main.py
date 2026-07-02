@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import sys
 from pathlib import Path as _Path
 
@@ -91,9 +92,16 @@ async def lifespan(app: FastAPI):
         load_kill_switch_from_db()
         logger.info("Platform initialised from %s", config_path)
     database.recover_stale_jobs(max_minutes=120)
-    await get_scheduler().start()
+    # ENABLE_SCHEDULER=0 lets an EC2 deployment run the scheduler as its own
+    # container/process (docker-compose "autonomous-scheduler" service) while
+    # this "api" process serves HTTP only — avoids two redundant scheduler
+    # loops polling the same DB. Defaults on (single-process dev/local mode).
+    scheduler_enabled = os.environ.get("ENABLE_SCHEDULER", "1") != "0"
+    if scheduler_enabled:
+        await get_scheduler().start()
     yield
-    await get_scheduler().stop()
+    if scheduler_enabled:
+        await get_scheduler().stop()
 
 
 app = FastAPI(

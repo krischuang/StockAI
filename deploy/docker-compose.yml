@@ -1,0 +1,130 @@
+# EC2 Docker Compose deployment — quant platform (Phase 4.8).
+#
+# Services
+# ────────
+#   api                    FastAPI app, HTTP only (ENABLE_SCHEDULER=0)
+#   dashboard              Next.js dashboard
+#   autonomous-scheduler   The exact same api image, but with the in-process
+#                          daily pipeline scheduler enabled (ENABLE_SCHEDULER=1)
+#                          and no port exposed to the host. Split from `api`
+#                          so a scheduler crash/restart never takes the
+#                          dashboard-facing HTTP API down, and so exactly one
+#                          scheduler loop polls the DB (never both).
+#   ibkr-gateway           IBKR Client Portal Gateway. THIS IS NOT BUILT HERE —
+#                          IBKR's gateway is a proprietary Java process shipped
+#                          by IBKR, not something this repo can package. Bring
+#                          your own image (several community Docker images
+#                          wrap IBKR's clientportal.gw distribution) or run the
+#                          gateway directly on the host and point
+#                          IBKR_GATEWAY_URL at it instead of using this service.
+#   ibkr-paper-sync        scripts/run_ibkr_paper_sync.py — read-only IBKR
+#                          state refresh loop (safe to run every 1-5 min).
+#   backup                 One-shot sqlite3 .backup on a cron schedule.
+#
+# Before first run
+# ─────────────────
+#   1. cp deploy/.env.example deploy/.env   and fill in every value
+#   2. Provide an IBKR Client Portal Gateway (see ibkr-gateway notes above)
+#   3. docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+#
+# See deploy/README.md for the full env var checklist, healthchecks, log
+# paths, backup instructions, and — most importantly — how to stop all
+# trading immediately.
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    environment:
+      ENABLE_SCHEDULER: "0"
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+    ports:
+      - "8000:8000"
+    volumes:
+      - quant-state:/app/quant_platform/state
+      - quant-logs:/var/log/quant-platform
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/autonomous-os/status', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  dashboard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.dashboard
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "3000:3000"
+
+  autonomous-scheduler:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      ENABLE_SCHEDULER: "1"
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+    # No ports: exposed — internal-only, dashboard/operators talk to `api`.
+    volumes:
+      - quant-state:/app/quant_platform/state
+      - quant-logs:/var/log/quant-platform
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/autonomous-os/status', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  # ── Bring your own image/binary — see notes at the top of this file. ────────
+  ibkr-gateway:
+    image: ${IBKR_GATEWAY_IMAGE:-your-ibkr-gateway-image-here}
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    volumes:
+      - ibkr-gateway-data:/root/ibkr
+
+  ibkr-paper-sync:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      - ibkr-gateway
+    entrypoint: ["python", "scripts/run_ibkr_paper_sync.py"]
+    environment:
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+      IBKR_SYNC_INTERVAL_SECONDS: ${IBKR_SYNC_INTERVAL_SECONDS:-120}
+      IBKR_RUNNER_DB_PATH: /app/quant_platform/state/platform.db
+    volumes:
+      - quant-state:/app/quant_platform/state
+      - quant-logs:/var/log/quant-platform
+
+  # Optional: nightly SQLite backup. Runs once per container start; schedule
+  # restarts (or swap for a real cron image) to get a recurring backup.
+  backup:
+    image: alpine:3.20
+    restart: "no"
+    volumes:
+      - quant-state:/data:ro
+      - ./backups:/backups
+    entrypoint:
+      - sh
+      - -c
+      - "apk add --no-cache sqlite && sqlite3 /data/platform.db \".backup '/backups/platform-$$(date +%Y%m%d-%H%M%S).db'\""
+
+volumes:
+  quant-state:
+  quant-logs:
+  ibkr-gateway-data:

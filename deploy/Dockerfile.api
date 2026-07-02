@@ -1,0 +1,31 @@
+# API + autonomous-scheduler image.
+#
+# The FastAPI app (quant_platform/api/main.py) starts the autonomous scheduler
+# in-process on startup (see lifespan()), so the same image/container serves
+# both the "api" and "autonomous-scheduler" roles in docker-compose.yml — they
+# are the same process, just documented as two logical services per the spec.
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY quant_platform ./quant_platform
+COPY scripts ./scripts
+
+# quant_platform/config.yaml points at quant_platform/state/platform.db by
+# default — mount a volume there (see docker-compose.yml) so the SQLite DB
+# survives container restarts/redeploys.
+RUN mkdir -p /app/quant_platform/state /var/log/quant-platform
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/autonomous-os/status', timeout=4)" || exit 1
+
+CMD ["uvicorn", "quant_platform.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
