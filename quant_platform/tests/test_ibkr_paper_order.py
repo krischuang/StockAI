@@ -107,9 +107,9 @@ class TestContractSearchParsing(unittest.TestCase):
         client = self._client()
         client._session.get.return_value = self._mock_resp([])
         client.search_contracts("AAPL", name=True)
-        call_kwargs = client._session.get.call_args
-        params = call_kwargs[1].get("params") or call_kwargs[0][1] if len(call_kwargs[0]) > 1 else {}
-        # Verify name=true was passed
+        call_args = client._session.get.call_args
+        # search_contracts always passes params as a kwarg (see IBKRClient._get)
+        params = call_args.kwargs.get("params") or {}
         self.assertIn("name", params)
         self.assertEqual(params["name"], "true")
 
@@ -524,13 +524,14 @@ class TestPaperTestOrderRouter(unittest.TestCase):
 
     def test_new_routes_are_registered_on_router(self):
         """contract/search, orders/paper-test, orders/reply/{id} must be on the router.
-        The /api/ibkr prefix is applied at app.include_router() time, so routes on the
-        router object itself use sub-paths only."""
+        The /api/ibkr prefix is baked into APIRouter(prefix=...) itself (see
+        ibkr_router.router), so routes on the router object already include it —
+        app.include_router() in main.py adds no further prefix."""
         import quant_platform.api.ibkr_router as router_module
         routes = {r.path for r in router_module.router.routes}
-        self.assertIn("/contract/search", routes)
-        self.assertIn("/orders/paper-test", routes)
-        self.assertIn("/orders/reply/{reply_id}", routes)
+        self.assertIn("/api/ibkr/contract/search", routes)
+        self.assertIn("/api/ibkr/orders/paper-test", routes)
+        self.assertIn("/api/ibkr/orders/reply/{reply_id}", routes)
 
     def test_paper_test_does_not_use_execution_service(self):
         """paper-test must NOT route through ExecutionService (SafetyGuardrails bypass)."""
