@@ -119,6 +119,21 @@ interface CandidateTimelineEvent {
   metadata: Record<string, unknown> | null
 }
 
+// Phase 4.9 — profitability validation (after-cost + walk-forward + overfitting gate)
+interface ProfitabilityValidation {
+  id: string
+  strategy_id: string
+  trading_date: string
+  source_data_type: 'IBKR_PAPER' | 'SHADOW' | 'INTERNAL_PAPER' | 'NONE' | string
+  passed: number
+  fail_reasons: string[]
+  gross_metrics: Record<string, unknown>
+  after_cost_metrics: Record<string, unknown>
+  walk_forward_metrics: Record<string, unknown>
+  overfitting_metrics: Record<string, unknown>
+  created_at: string
+}
+
 // ── Formatting helpers ─────────────────────────────────────────────────────────
 
 function fmt(v: number | null | undefined, d = 2): string {
@@ -380,8 +395,8 @@ function SchedulerCard({
 const PIPELINE_STEPS = [
   'scanner', 'strategy_discovery', 'candidate_selection', 'suspicion_scoring',
   'paper_session_creation', 'paper_trading_step', 'paper_performance_gate',
-  'shadow_session_creation', 'shadow_trading_step', 'live_readiness_evaluation',
-  'lifecycle_transition', 'decay_check', 'report_generation',
+  'shadow_session_creation', 'shadow_trading_step', 'profitability_validation',
+  'live_readiness_evaluation', 'lifecycle_transition', 'decay_check', 'report_generation',
 ]
 const STEP_LABELS: Record<string, string> = {
   scanner:                    'Scanner',
@@ -392,6 +407,7 @@ const STEP_LABELS: Record<string, string> = {
   paper_trading_step:         'Paper Trade Step',
   paper_performance_gate:     'Paper Gate',
   shadow_session_creation:    'Shadow Creation',
+  profitability_validation:   'Profitability Gate',
   shadow_trading_step:        'Shadow Trade Step',
   live_readiness_evaluation:  'Live Readiness',
   lifecycle_transition:       'Lifecycle',
@@ -618,6 +634,129 @@ function ReportHistoryPanel({ reports }: { reports: Report[] }) {
   )
 }
 
+// ── Profitability validation section (Phase 4.9) ────────────────────────────────
+
+const SOURCE_LABELS: Record<string, string> = {
+  IBKR_PAPER: 'IBKR paper (real fills)',
+  SHADOW: 'Shadow (simulated, live data)',
+  INTERNAL_PAPER: 'Internal paper (fully simulated)',
+  NONE: 'No data',
+}
+
+function num(m: Record<string, unknown> | null | undefined, key: string): number | null {
+  const v = m?.[key]
+  return typeof v === 'number' ? v : null
+}
+
+function ProfitabilityValidationSection({
+  loading, data,
+}: { loading: boolean; data: ProfitabilityValidation | null }) {
+  if (loading) {
+    return <div className="text-gray-600 text-sm mb-4">Loading profitability validation…</div>
+  }
+  if (!data) {
+    return (
+      <div className="mb-4 p-3 bg-gray-800/40 border border-gray-800 rounded text-xs text-gray-500">
+        Not yet evaluated by the profitability validation gate — the strategy needs enough
+        paper/shadow/IBKR paper trade history first.
+      </div>
+    )
+  }
+
+  const ac = data.after_cost_metrics
+  const wf = data.walk_forward_metrics
+  const of = data.overfitting_metrics
+  const passed = data.passed === 1
+
+  const grossReturn = num(ac, 'gross_return')
+  const netReturn = num(ac, 'net_return_after_costs')
+  const totalCost = num(ac, 'total_cost')
+  const totalCostBps = num(ac, 'total_cost_bps')
+  const sharpe = num(ac, 'after_cost_sharpe')
+  const maxDd = num(ac, 'after_cost_max_drawdown')
+  const edgeBps = num(ac, 'edge_after_cost_bps')
+  const wfPassRate = num(wf, 'walk_forward_pass_rate')
+  const validWindows = num(wf, 'number_of_valid_windows')
+  const failedWindows = num(wf, 'number_of_failed_windows')
+  const overfittingLevel = (of?.overfitting_risk_level as string | undefined) ?? null
+
+  const overfittingColor: Record<string, string> = {
+    LOW: 'text-emerald-400', MEDIUM: 'text-yellow-400', HIGH: 'text-orange-400', EXTREME: 'text-red-400',
+  }
+
+  return (
+    <div className="mb-4 bg-gray-900 border border-gray-800/60 rounded p-3">
+      <div className="flex items-center gap-2 mb-3">
+        <span className="text-gray-300 text-xs font-medium uppercase tracking-widest">Profitability Validation</span>
+        <span className={`text-xs px-1.5 py-0.5 rounded border ${
+          passed ? 'border-emerald-700 bg-emerald-900/20 text-emerald-300' : 'border-red-700 bg-red-900/20 text-red-400'
+        }`}>
+          {passed ? 'PASSED' : 'FAILED'}
+        </span>
+        <span className="text-gray-600 text-xs ml-auto">{SOURCE_LABELS[data.source_data_type] ?? data.source_data_type}</span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs mb-3">
+        <div>
+          <div className="text-gray-600">Gross return</div>
+          <div className="text-gray-300 font-mono">{fmtPct(grossReturn)}</div>
+        </div>
+        <div>
+          <div className="text-gray-600">Net return (after costs)</div>
+          <div className={`font-mono ${netReturn != null && netReturn < 0 ? 'text-red-400' : 'text-gray-300'}`}>{fmtPct(netReturn)}</div>
+        </div>
+        <div>
+          <div className="text-gray-600">Total est. costs</div>
+          <div className="text-gray-300 font-mono">${fmt(totalCost, 0)} ({fmt(totalCostBps, 1)} bps)</div>
+        </div>
+        <div>
+          <div className="text-gray-600">Edge after cost</div>
+          <div className={`font-mono ${edgeBps != null && edgeBps <= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmt(edgeBps, 1)} bps</div>
+        </div>
+        <div>
+          <div className="text-gray-600">After-cost Sharpe</div>
+          <div className="text-gray-300 font-mono">{fmt(sharpe)}</div>
+        </div>
+        <div>
+          <div className="text-gray-600">After-cost max drawdown</div>
+          <div className="text-gray-300 font-mono">{fmtPct(maxDd != null ? -Math.abs(maxDd) : null)}</div>
+        </div>
+        <div>
+          <div className="text-gray-600">Walk-forward pass rate</div>
+          <div className="text-gray-300 font-mono">
+            {wfPassRate != null ? `${(wfPassRate * 100).toFixed(0)}%` : '—'}
+            {validWindows != null && <span className="text-gray-600"> ({validWindows} valid{failedWindows ? `, ${failedWindows} failed` : ''})</span>}
+          </div>
+        </div>
+        <div>
+          <div className="text-gray-600">Overfitting risk</div>
+          <div className={`font-mono ${overfittingLevel ? overfittingColor[overfittingLevel] ?? 'text-gray-300' : 'text-gray-600'}`}>
+            {overfittingLevel ?? '—'}
+          </div>
+        </div>
+      </div>
+
+      {data.fail_reasons.length > 0 && (
+        <div className="mb-3">
+          <div className="text-gray-600 text-xs mb-1">Fail reasons</div>
+          <ul className="space-y-0.5">
+            {data.fail_reasons.map((r, i) => (
+              <li key={i} className="text-red-400 text-xs">• {r}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="text-gray-600 text-xs">{fmtTimeShort(data.created_at)}</div>
+
+      <div className="mt-3 p-2 bg-yellow-900/10 border border-yellow-800/40 rounded text-xs text-yellow-400/90 leading-relaxed">
+        Passing profitability validation does not guarantee future profit. It only means the
+        strategy passed historical, simulated, and paper-trading checks after estimated costs.
+      </div>
+    </div>
+  )
+}
+
 // ── Candidate timeline drawer ──────────────────────────────────────────────────
 
 function CandidateTimelineDrawer({
@@ -627,6 +766,8 @@ function CandidateTimelineDrawer({
 }) {
   const [events, setEvents] = useState<CandidateTimelineEvent[]>([])
   const [loading, setLoading] = useState(true)
+  const [profitability, setProfitability] = useState<ProfitabilityValidation | null>(null)
+  const [profitabilityLoading, setProfitabilityLoading] = useState(true)
 
   useEffect(() => {
     setLoading(true)
@@ -635,6 +776,13 @@ function CandidateTimelineDrawer({
       .then(d => { if (d) setEvents(d.events ?? []) })
       .catch(() => {})
       .finally(() => setLoading(false))
+
+    setProfitabilityLoading(true)
+    fetch(`${API}/api/autonomous-os/candidates/${candidateId}/profitability`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d) setProfitability(d.latest ?? null) })
+      .catch(() => {})
+      .finally(() => setProfitabilityLoading(false))
   }, [candidateId])
 
   const statusColor: Record<string, string> = {
@@ -649,6 +797,8 @@ function CandidateTimelineDrawer({
     PROMOTED_TO_SHADOW:            'border-cyan-600 bg-cyan-900/20 text-cyan-300',
     LIVE_READY_APPROVED_BY_RULES:  'border-emerald-500 bg-emerald-900/30 text-emerald-300',
     LIVE_READINESS_BLOCKED:        'border-yellow-700 bg-yellow-900/10 text-yellow-400',
+    PROFITABILITY_VALIDATION_PASSED: 'border-emerald-600 bg-emerald-900/20 text-emerald-300',
+    PROFITABILITY_VALIDATION_FAILED: 'border-red-700 bg-red-900/10 text-red-400',
   }
 
   return (
@@ -663,6 +813,8 @@ function CandidateTimelineDrawer({
           <button onClick={onClose} className="text-gray-500 hover:text-gray-300 text-lg">✕</button>
         </div>
         <div className="overflow-y-auto flex-1 p-4">
+          <ProfitabilityValidationSection loading={profitabilityLoading} data={profitability} />
+          <div className="text-gray-600 text-xs uppercase tracking-widest mb-2 mt-2">Lifecycle Timeline</div>
           {loading && <div className="text-gray-600 text-sm">Loading timeline…</div>}
           {!loading && events.length === 0 && (
             <div className="text-gray-600 text-sm">No timeline events found.</div>

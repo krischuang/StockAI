@@ -18,6 +18,7 @@ POST /api/autonomous-os/schedule/trigger-now
 POST /api/autonomous-os/schedule/enable
 POST /api/autonomous-os/schedule/disable
 GET  /api/autonomous-os/candidates/{id}/timeline
+GET  /api/autonomous-os/candidates/{id}/profitability
 GET  /api/autonomous-os/config/thresholds  (existing, enhanced)
 PUT  /api/autonomous-os/config/thresholds
 GET  /api/autonomous-os/config/thresholds/history
@@ -504,6 +505,26 @@ def get_candidate_timeline(candidate_id: str, limit: int = 100):
         "current_status": candidate.get("status"),
         "events":         events,
         "total":          len(events),
+    }
+
+
+@router.get("/candidates/{candidate_id}/profitability")
+def get_candidate_profitability(candidate_id: str, limit: int = 10):
+    """
+    Phase 4.9 profitability validation history for a candidate, most recent
+    first. `latest` is the single most recent record (or null if the
+    strategy hasn't been evaluated yet — e.g. still in internal paper mode).
+    """
+    candidate = database.get_strategy_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(404, f"Candidate {candidate_id} not found")
+    history = database.get_profitability_validations(candidate_id, limit=limit)
+    return {
+        "candidate_id": candidate_id,
+        "candidate_name": candidate.get("name", candidate_id[:8]),
+        "latest": history[0] if history else None,
+        "history": history,
+        "total": len(history),
     }
 
 
