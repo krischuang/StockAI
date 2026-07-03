@@ -76,6 +76,7 @@ from .ibkr_router import router as ibkr_router
 from .strategy_discovery_router import router as strategy_discovery_router
 from .paper_trading_router import router as paper_trading_router
 from .autonomous_os_router import router as autonomous_os_router
+from .portfolio_risk_router import router as portfolio_risk_router
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +149,7 @@ app.include_router(strategy_discovery_router)
 app.include_router(paper_trading_router)
 # Autonomous OS Phase 4 — rule-based daily pipeline orchestration
 app.include_router(autonomous_os_router)
+app.include_router(portfolio_risk_router)
 
 
 # ── Status ────────────────────────────────────────────────────────────────────
