@@ -871,7 +871,7 @@ def save_alpha_report(strategy_id: str, p_value: float, sharpe_ci: tuple,
 
 # ── Paper trading sessions ────────────────────────────────────────────────────
 
-def create_paper_session(name: str, strategy_name: str, universe: list[str],
+def create_manual_paper_session(name: str, strategy_name: str, universe: list[str],
                          starting_capital: float = 1000.0, currency: str = "AUD",
                          commission_rate: float = 0.001) -> str:
     sid = str(uuid.uuid4())
@@ -887,7 +887,7 @@ def create_paper_session(name: str, strategy_name: str, universe: list[str],
     return sid
 
 
-def get_paper_session(session_id: str) -> dict | None:
+def get_manual_paper_session(session_id: str) -> dict | None:
     with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM paper_sessions WHERE id=?", (session_id,)

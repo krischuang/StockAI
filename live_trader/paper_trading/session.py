@@ -8,8 +8,9 @@ quant_platform database layer, so multiple sessions can run in parallel.
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
+
+from quant_platform.core.timeutils import today_syd
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class PaperTradingSession:
                starting_capital: float = 1000.0, currency: str = "AUD",
                commission_rate: float = 0.001) -> "PaperTradingSession":
         db = _db()
-        session_id = db.create_paper_session(
+        session_id = db.create_manual_paper_session(
             name=name,
             strategy_name=strategy_name,
             universe=universe,
@@ -112,7 +113,7 @@ class PaperTradingSession:
     @classmethod
     def load(cls, session_id: str) -> "PaperTradingSession":
         db = _db()
-        row = db.get_paper_session(session_id)
+        row = db.get_manual_paper_session(session_id)
         if row is None:
             raise ValueError(f"Session {session_id} not found")
         universe = row["universe"] if isinstance(row["universe"], list) else []
@@ -180,7 +181,7 @@ class PaperTradingSession:
                                      new_avg, old["opened_at"])
         else:
             db.upsert_paper_position(self.session_id, symbol, shares, price,
-                                     datetime.utcnow().date().isoformat())
+                                     today_syd().isoformat())
 
         db.log_paper_trade(self.session_id, symbol, "buy", shares, price,
                            commission, pnl=None, reason=reason)
@@ -232,7 +233,7 @@ class PaperTradingSession:
         summary = self.get_summary(prices)
         db.save_paper_equity(
             session_id=self.session_id,
-            date=datetime.utcnow().date().isoformat(),
+            date=today_syd().isoformat(),
             equity=summary.equity,
             cash=summary.cash,
             num_positions=summary.num_positions,

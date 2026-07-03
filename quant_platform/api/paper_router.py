@@ -75,7 +75,7 @@ def list_sessions(status: str | None = None):
 
 @paper_router.get("/sessions/{session_id}")
 def get_session(session_id: str):
-    row = database.get_paper_session(session_id)
+    row = database.get_manual_paper_session(session_id)
     if not row:
         raise HTTPException(status_code=404, detail="Session not found")
     if isinstance(row.get("universe"), str):
@@ -91,7 +91,7 @@ def get_session(session_id: str):
 def get_session_equity(session_id: str, days: int = 365):
     _require_session(session_id)
     history = database.get_paper_equity_history(session_id, days=days)
-    session = database.get_paper_session(session_id)
+    session = database.get_manual_paper_session(session_id)
     start_capital = float(session["starting_capital"]) if session else 1000.0
 
     # Buy-and-hold benchmark using first symbol in universe
@@ -255,7 +255,7 @@ def get_latest_scan():
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _require_session(session_id: str) -> None:
-    if not database.get_paper_session(session_id):
+    if not database.get_manual_paper_session(session_id):
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
 
 
