@@ -176,11 +176,18 @@ def generate_decisions(
     adapter: IBKRPaperBrokerAdapter,
     trading_date: str | None = None,
     max_position_pct: float = 0.10,
+    allocation: dict | None = None,
 ) -> list[dict]:
     """
     Generate (and persist) one decision record per symbol with an actionable
     signal today. Every rejection path also writes a decision record — nothing
     is silently skipped. Returns [] only when there is genuinely no signal.
+
+    `allocation` is the per-strategy AllocationResult dict computed by the
+    portfolio_allocation_and_risk_check pipeline stage (Phase 5.0), read from
+    context by the caller. When None (legacy callers, tests, the config-
+    disabled fallback path), sizing behaves exactly as before this phase —
+    pure percent-of-equity, no portfolio-level cap.
     """
     trading_date = trading_date or _today()
     strategy_id = candidate["id"]
@@ -192,6 +199,12 @@ def generate_decisions(
         return [_rejected_decision(
             strategy_id, trading_date, "", "n/a", "rejected_degraded",
             f"status={status} lifecycle={lifecycle_state}",
+        )]
+
+    if allocation is not None and (allocation.get("hard_zero") or allocation.get("recommended_capital", 0) <= 0):
+        reason = allocation.get("hard_zero_reason") or "zero portfolio allocation"
+        return [_rejected_decision(
+            strategy_id, trading_date, "", "n/a", "rejected_zero_allocation", reason,
         )]
 
     if kill_switch_active():
@@ -253,8 +266,19 @@ def generate_decisions(
         current_qty = float(current_pos["quantity"]) if current_pos else 0.0
 
         if signal_type == "BUY":
-            target_qty = size_target_position(account.equity, price, max_position_pct)
+            effective_pct = max_position_pct
+            if allocation is not None and account.equity > 0:
+                max_notional = float(allocation.get("max_position_notional", account.equity * max_position_pct))
+                effective_pct = min(max_position_pct, max_notional / account.equity)
+            target_qty = size_target_position(account.equity, price, effective_pct)
             order_side, quantity = "buy", max(0, target_qty - current_qty)
+            if allocation is not None and target_qty <= 0 and current_qty <= 0:
+                decisions.append(_rejected_decision(
+                    strategy_id, trading_date, symbol, signal_type,
+                    "rejected_allocation_too_small",
+                    f"allocation cap too small for one share of {symbol} at price {price:.2f}",
+                ))
+                continue
         elif signal_type == "SELL":
             target_qty, order_side, quantity = 0, "sell", current_qty
         else:
@@ -264,12 +288,21 @@ def generate_decisions(
             continue
 
         idem_key = _idempotency_key(strategy_id, trading_date, symbol, signal_type, "1")
+        risk_result = (
+            {
+                "stage": "preorder", "approved": True,
+                "allocation_capital": allocation.get("recommended_capital"),
+                "max_position_notional": allocation.get("max_position_notional"),
+                "max_daily_order_notional": allocation.get("max_daily_order_notional"),
+            }
+            if allocation is not None else {}
+        )
         decision = {
             "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
             "symbol": symbol, "signal": signal_type, "signal_version": "1",
             "target_position": target_qty, "current_position": current_qty,
             "order_side": order_side, "quantity": quantity, "estimated_price": price,
-            "risk_result": {}, "status": "generated", "reason": "", "idempotency_key": idem_key,
+            "risk_result": risk_result, "status": "generated", "reason": "", "idempotency_key": idem_key,
         }
         saved_id = database.save_ibkr_paper_decision(decision)
         decision["id"] = saved_id
@@ -280,8 +313,24 @@ def generate_decisions(
 
 # ── 3. Order submission ─────────────────────────────────────────────────────────
 
-def submit_decision(decision: dict, adapter: IBKRPaperBrokerAdapter, svc: ExecutionService) -> dict:
-    """Submit exactly one decision. Always routes through ExecutionService.submit()."""
+def submit_decision(
+    decision: dict,
+    adapter: IBKRPaperBrokerAdapter,
+    svc: ExecutionService,
+    exposure_tracker: Any = None,
+    strategy_caps: dict | None = None,
+) -> dict:
+    """
+    Submit exactly one decision. Always routes through ExecutionService.submit().
+
+    `exposure_tracker` (portfolio_risk.risk_limits.ExposureTracker), when
+    provided, performs a last-mile cumulative portfolio-risk check *before*
+    the order ever reaches ExecutionService/SafetyGuardrails — sequential
+    decisions in the same submission loop that would collectively breach a
+    portfolio-wide cap are rejected here even if each was individually fine
+    at generation time. On a subsequent broker-level rejection, the
+    reservation is released so it doesn't permanently consume headroom.
+    """
     strategy_id, symbol = decision["strategy_id"], decision["symbol"]
     trading_date, signal_version = decision["trading_date"], decision.get("signal_version", "1")
 
@@ -314,12 +363,25 @@ def submit_decision(decision: dict, adapter: IBKRPaperBrokerAdapter, svc: Execut
         )
         return {"submitted": False, "reason": "account_not_paper"}
 
+    if exposure_tracker is not None:
+        approved, limit_type, detail = exposure_tracker.check_and_reserve(
+            strategy_id, symbol, decision["order_side"], decision["quantity"], decision["estimated_price"],
+            strategy_caps=strategy_caps,
+        )
+        if not approved:
+            database.update_ibkr_paper_decision(decision["id"], status="rejected_portfolio_risk", reason=detail)
+            return {"submitted": False, "reason": "portfolio_risk_rejected", "limit_type": limit_type, "detail": detail}
+
     result = svc.submit(
         symbol=symbol, side=decision["order_side"], quantity=decision["quantity"],
         price=decision["estimated_price"], strategy_id=strategy_id,
     )
 
     if not result.safety.approved or result.order.status == OrderStatus.REJECTED:
+        if exposure_tracker is not None:
+            exposure_tracker.release(
+                strategy_id, symbol, decision["order_side"], decision["quantity"], decision["estimated_price"],
+            )
         reason = result.safety.rejection_reason or result.order.notes or "rejected"
         database.update_ibkr_paper_decision(decision["id"], status="rejected_safety", reason=reason)
         return {"submitted": False, "reason": reason}
