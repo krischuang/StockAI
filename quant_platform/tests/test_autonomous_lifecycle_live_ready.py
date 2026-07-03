@@ -138,12 +138,13 @@ def _promote_to_shadow(db, cid: str) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestPipelineStageOrder:
-    def test_pipeline_includes_all_21_stages_in_order(self):
+    def test_pipeline_includes_all_22_stages_in_order(self):
         expected = [
             "scanner", "strategy_discovery", "candidate_selection", "suspicion_scoring",
             "paper_session_creation", "paper_trading_step", "paper_performance_gate",
             "shadow_session_creation", "shadow_trading_step", "shadow_decay_check",
-            "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
+            "ibkr_paper_eligibility_check", "portfolio_allocation_and_risk_check",
+            "ibkr_paper_order_generation",
             "ibkr_paper_order_submission", "ibkr_paper_sync",
             "ibkr_reconciliation", "ibkr_paper_performance_gate",
             "profitability_validation",

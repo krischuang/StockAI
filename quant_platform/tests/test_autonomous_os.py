@@ -68,10 +68,10 @@ from quant_platform.autonomous.orchestrator import (
 
 
 class TestPipelineStepsExtended:
-    """Phase 4.7/4.8/4.9 — pipeline extended from 8 to 21 steps (paper → shadow → IBKR paper → profitability → live-ready)."""
+    """Phase 4.7/4.8/4.9/5.0 — pipeline extended from 8 to 22 steps (paper → shadow → IBKR paper → portfolio risk → profitability → live-ready)."""
 
-    def test_pipeline_has_21_steps(self):
-        assert len(PIPELINE_STEPS) == 21
+    def test_pipeline_has_22_steps(self):
+        assert len(PIPELINE_STEPS) == 22
 
     def test_legacy_8_steps_still_present_and_in_order(self):
         """Backward compatibility: none of the original 8 steps were removed or reordered."""
@@ -85,7 +85,8 @@ class TestPipelineStepsExtended:
         for step in (
             "paper_performance_gate", "shadow_session_creation",
             "shadow_trading_step", "shadow_decay_check",
-            "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
+            "ibkr_paper_eligibility_check", "portfolio_allocation_and_risk_check",
+            "ibkr_paper_order_generation",
             "ibkr_paper_order_submission", "ibkr_paper_sync",
             "ibkr_reconciliation", "ibkr_paper_performance_gate",
             "live_readiness_evaluation", "lifecycle_transition",
@@ -113,6 +114,17 @@ class TestPipelineStepsExtended:
         assert "profitability_validation" in PIPELINE_STEPS
         assert idx["ibkr_paper_performance_gate"] < idx["profitability_validation"]
         assert idx["profitability_validation"] < idx["live_readiness_evaluation"]
+
+    def test_portfolio_allocation_step_present(self):
+        assert "portfolio_allocation_and_risk_check" in PIPELINE_STEPS
+
+    def test_portfolio_allocation_step_runs_after_eligibility_check(self):
+        idx = {s: i for i, s in enumerate(PIPELINE_STEPS)}
+        assert idx["ibkr_paper_eligibility_check"] < idx["portfolio_allocation_and_risk_check"]
+
+    def test_portfolio_allocation_step_runs_before_order_generation(self):
+        idx = {s: i for i, s in enumerate(PIPELINE_STEPS)}
+        assert idx["portfolio_allocation_and_risk_check"] < idx["ibkr_paper_order_generation"]
 
 
 # ── shared fixtures ───────────────────────────────────────────────────────────
@@ -1343,3 +1355,100 @@ class TestDryRunDataHygiene:
         deleted = db.cleanup_dry_run_candidates(older_than_days=1)
         assert deleted == 1
         assert db.get_strategy_candidate(cid) is None
+
+
+# ── Phase 5.0 — portfolio_allocation_and_risk_check pipeline integration ──────
+
+class TestPortfolioAllocationPipelineStage:
+    """
+    Integration tests for the new portfolio_allocation_and_risk_check step —
+    dry-run persistence skip, summary-field wiring into report_generation,
+    and the IBKRLiveBrokerAdapter-stays-blocked regression check required by
+    the Phase 5.0 spec (also covered in more depth in test_portfolio_risk.py).
+    """
+
+    def test_portfolio_allocation_step_skips_persistence_in_dry_run(self, db):
+        from quant_platform.autonomous.orchestrator import PipelineOrchestrator
+
+        run_id = str(uuid.uuid4())
+        candidate_id = str(uuid.uuid4())
+        db_conn_candidate = {
+            "id": candidate_id, "run_id": run_id, "status": "IB_PAPER_ACTIVE",
+            "template": "RSI_MEAN_REVERSION", "universe": "sp500_top50",
+        }
+        with (
+            patch(
+                "quant_platform.autonomous.orchestrator.database.get_strategy_candidates",
+                side_effect=lambda status=None, **kw: (
+                    [db_conn_candidate] if status == "IB_PAPER_ACTIVE" else []
+                ),
+            ),
+            patch("quant_platform.autonomous.orchestrator.database.get_portfolio_risk_config",
+                  return_value={"enabled": 1, "limits_json": {}, "allocation_weights_json": {},
+                                "cash_reserve_pct": 0.05, "default_starting_capital": 100000.0}),
+            patch("quant_platform.autonomous.orchestrator.database.get_strategy_candidate",
+                  return_value=db_conn_candidate),
+            patch("quant_platform.autonomous.orchestrator.database.get_lifecycle", return_value=None),
+            patch("quant_platform.autonomous.orchestrator.database.get_latest_profitability_validation",
+                  return_value={"passed": True, "after_cost_metrics": {"after_cost_sharpe": 1.0},
+                                "walk_forward_metrics": {"stability_score": 0.8},
+                                "overfitting_metrics": {"overfitting_risk_level": "LOW"}}),
+            patch("quant_platform.autonomous.orchestrator.database.get_ibkr_paper_strategy_state",
+                  return_value={"ibkr_paper_days": 90, "ibkr_reconciliation_clean_days": 20, "ibkr_paper_trades": 50}),
+            patch("quant_platform.autonomous.orchestrator.database.get_candidate_events", return_value=[]),
+            patch("quant_platform.autonomous.orchestrator.database.get_latest_ibkr_account_snapshot", return_value=None),
+            patch("quant_platform.autonomous.orchestrator.database.get_portfolio_equity_snapshots", return_value=[]),
+            patch("quant_platform.autonomous.orchestrator.database.save_portfolio_allocation") as mock_save,
+        ):
+            orch = PipelineOrchestrator(dry_run=True)
+            result = orch._step_portfolio_allocation_and_risk_check("job-dry", {"__dry_run__": True})
+
+        mock_save.assert_not_called()
+        assert result["dry_run"] is True
+        assert result["portfolio_allocation_checked"] is True
+        # Even without persistence, the allocation is still computed for the
+        # next step (order generation) to read from context this same run.
+        assert candidate_id in result["allocations_by_strategy"]
+
+    def test_report_generation_includes_new_summary_fields(self, db):
+        from quant_platform.autonomous.orchestrator import PipelineOrchestrator
+
+        job_id = db.create_autonomous_job()
+        orch = PipelineOrchestrator(dry_run=False)
+        context = {
+            "__dry_run__": False,
+            "portfolio_allocation_and_risk_check": {
+                "portfolio_allocation_checked": True,
+                "strategies_allocated": 2,
+                "strategies_zero_allocated": 1,
+                "portfolio_risk_rejections": 1,
+                "total_recommended_capital": 5000.0,
+                "gross_exposure_after_allocation": 5000.0,
+                "net_exposure_after_allocation": 5000.0,
+                "errors": [],
+            },
+        }
+        result = orch._step_report_generation(job_id, context)
+        summary = result["summary"]
+        for field in (
+            "portfolio_allocation_checked", "strategies_allocated", "strategies_zero_allocated",
+            "portfolio_risk_rejections", "total_recommended_capital",
+            "gross_exposure_after_allocation", "net_exposure_after_allocation",
+        ):
+            assert field in summary
+        assert summary["strategies_allocated"] == 2
+        assert summary["strategies_zero_allocated"] == 1
+        assert summary["total_recommended_capital"] == 5000.0
+
+    def test_ibkr_live_broker_adapter_place_order_still_raises(self):
+        """
+        Regression check: Phase 5.0 must not touch IBKRLiveBrokerAdapter.
+        place_order() (and therefore ExecutionService.submit() built on it)
+        must still unconditionally refuse to place a live order.
+        """
+        from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
+        from quant_platform.execution.brokers.base import OrderSide
+
+        adapter = IBKRLiveBrokerAdapter.__new__(IBKRLiveBrokerAdapter)
+        with pytest.raises(NotImplementedError):
+            adapter.place_order(symbol="AAPL", side=OrderSide.BUY, quantity=1)
