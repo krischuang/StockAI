@@ -16,33 +16,60 @@ places only simulated-fill orders into an IBKR **paper** account.
 
 ## First-time setup
 
+This deploys the **core platform only** — `api`, `dashboard`, and
+`autonomous-scheduler`. IBKR paper trading is opt-in (see "IBKR Gateway"
+below) and does not need to be configured to run the core platform.
+
 ```bash
 git clone <this repo> && cd "Stock System"
 cp deploy/.env.example deploy/.env
-$EDITOR deploy/.env          # fill in IBKR_GATEWAY_URL, IBKR_ACCOUNT_ID, etc.
+$EDITOR deploy/.env          # core platform needs no vars filled in by default
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ```
+
+This starts only `api`, `dashboard`, and `autonomous-scheduler`. The
+`ibkr-gateway` and `ibkr-paper-sync` services are tagged with the Compose
+`ibkr` profile, so they are skipped entirely by the command above — a plain
+`up` never touches the `IBKR_GATEWAY_IMAGE` placeholder.
 
 ## Required environment variables (checklist)
 
 | Variable | Required | Notes |
 |---|---|---|
-| `IBKR_GATEWAY_URL` | yes | e.g. `https://ibkr-gateway:5001` |
-| `IBKR_ACCOUNT_ID` | yes | **must start with `DU`** — validated at 3 independent layers; the process refuses to run otherwise |
+| `IBKR_GATEWAY_URL` | only with `--profile ibkr` | e.g. `https://ibkr-gateway:5001` |
+| `IBKR_ACCOUNT_ID` | only with `--profile ibkr` | **must start with `DU`** — validated at 3 independent layers; the relevant request/pipeline step refuses to run otherwise |
 | `IBKR_GATEWAY_IMAGE` | only if bringing your own gateway image | see "IBKR Gateway" below |
 | `IBKR_SYNC_INTERVAL_SECONDS` | no (default 120) | sync-only, safe at 60-300s |
 
-## IBKR Gateway
+Without IBKR configured, `/api/ibkr/*` routes return `503 IBKR not configured`
+and the autonomous pipeline's IBKR-dependent steps soft-fail (skipped, logged)
+instead of crashing — the core platform is unaffected.
+
+## IBKR Gateway (optional — enable the "ibkr" Compose profile)
 
 IBKR's Client Portal Gateway is a proprietary Java process distributed by
-IBKR — it is **not built or fabricated by this repo**. Two options:
+IBKR — it is **not built or fabricated by this repo**, and is not required to
+run the core platform. When you're ready to enable IBKR paper trading, two
+options:
 
 1. **Run it on the EC2 host directly** (outside Docker), following IBKR's own
    `clientportal.gw` distribution instructions, and point
-   `IBKR_GATEWAY_URL=https://<host-ip>:5001` at it. Remove/ignore the
-   `ibkr-gateway` compose service in this case.
+   `IBKR_GATEWAY_URL=https://<host-ip>:5001` at it. Leave the `ibkr-gateway`
+   compose service disabled (don't pass `--profile ibkr`) in this case, but
+   still enable the profile for `ibkr-paper-sync` if you want the sync loop —
+   see below.
 2. **Supply your own Docker image** wrapping IBKR's gateway distribution
    (several community images do this) via `IBKR_GATEWAY_IMAGE` in `.env`.
+
+Either way, fill in `IBKR_GATEWAY_URL`/`IBKR_ACCOUNT_ID` in `deploy/.env` and
+start the IBKR services with:
+
+```bash
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile ibkr up -d --build
+```
+
+or set `COMPOSE_PROFILES=ibkr` in `deploy/.env` so a plain `up` includes them
+going forward.
 
 ## Gateway authentication (manual — cannot be fully automated)
 

@@ -17,15 +17,31 @@
 #                          wrap IBKR's clientportal.gw distribution) or run the
 #                          gateway directly on the host and point
 #                          IBKR_GATEWAY_URL at it instead of using this service.
+#                          Gated behind the "ibkr" Compose profile (see below).
 #   ibkr-paper-sync        scripts/run_ibkr_paper_sync.py — read-only IBKR
 #                          state refresh loop (safe to run every 1-5 min).
+#                          Gated behind the "ibkr" Compose profile (see below).
 #   backup                 One-shot sqlite3 .backup on a cron schedule.
+#
+# IBKR services are opt-in (Compose profiles)
+# ────────────────────────────────────────────
+# `ibkr-gateway` and `ibkr-paper-sync` are tagged `profiles: ["ibkr"]`, so a
+# plain `docker compose up` NEVER starts them and never touches the
+# IBKR_GATEWAY_IMAGE placeholder — the core platform (api, dashboard,
+# autonomous-scheduler) runs standalone. The autonomous pipeline's
+# ibkr_paper_order_submission step and the /api/ibkr/* routes are lazily
+# initialised and soft-fail (503 / skipped step) when IBKR isn't configured,
+# so this is safe. To turn IBKR paper trading on later, once you have a
+# gateway image/URL:
+#   docker compose --profile ibkr -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+# or set COMPOSE_PROFILES=ibkr in deploy/.env so plain `up` includes it.
 #
 # Before first run
 # ─────────────────
 #   1. cp deploy/.env.example deploy/.env   and fill in every value
-#   2. Provide an IBKR Client Portal Gateway (see ibkr-gateway notes above)
-#   3. docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+#   2. (Optional, only for IBKR paper trading) provide an IBKR Client Portal
+#      Gateway — see ibkr-gateway notes above — and enable the "ibkr" profile
+#   3. docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 #
 # See deploy/README.md for the full env var checklist, healthchecks, log
 # paths, backup instructions, and — most importantly — how to stop all
@@ -39,8 +55,8 @@ services:
     restart: unless-stopped
     environment:
       ENABLE_SCHEDULER: "0"
-      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
-      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL:-}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID:-}
     ports:
       - "8000:8000"
     volumes:
@@ -72,8 +88,8 @@ services:
       - api
     environment:
       ENABLE_SCHEDULER: "1"
-      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
-      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL:-}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID:-}
     # No ports: exposed — internal-only, dashboard/operators talk to `api`.
     volumes:
       - quant-state:/app/quant_platform/state
@@ -85,8 +101,11 @@ services:
       start_period: 20s
       retries: 3
 
-  # ── Bring your own image/binary — see notes at the top of this file. ────────
+  # ── Opt-in via the "ibkr" Compose profile — not started by a plain
+  # `docker compose up`. Enable with `--profile ibkr` or COMPOSE_PROFILES=ibkr
+  # once you have a real gateway image/URL (see notes at the top of this file).
   ibkr-gateway:
+    profiles: ["ibkr"]
     image: ${IBKR_GATEWAY_IMAGE:-your-ibkr-gateway-image-here}
     restart: unless-stopped
     ports:
@@ -95,6 +114,7 @@ services:
       - ibkr-gateway-data:/root/ibkr
 
   ibkr-paper-sync:
+    profiles: ["ibkr"]
     build:
       context: ..
       dockerfile: deploy/Dockerfile.api
@@ -103,8 +123,8 @@ services:
       - ibkr-gateway
     entrypoint: ["python", "scripts/run_ibkr_paper_sync.py"]
     environment:
-      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL}
-      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID}
+      IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL:-}
+      IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID:-}
       IBKR_SYNC_INTERVAL_SECONDS: ${IBKR_SYNC_INTERVAL_SECONDS:-120}
       IBKR_RUNNER_DB_PATH: /app/quant_platform/state/platform.db
     volumes:

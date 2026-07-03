@@ -99,9 +99,9 @@ function pnlColor(n: number | undefined | null) {
   return n >= 0 ? 'text-emerald-400' : 'text-red-400'
 }
 
-function EquityTooltip({ active, payload, label }: { active?: boolean; payload?: any[]; label?: string }) {
+function EquityTooltip({ active, payload, label }: { active?: boolean; payload?: { payload: EquityPoint }[]; label?: string }) {
   if (!active || !payload?.length) return null
-  const p = payload[0]?.payload as EquityPoint
+  const p = payload[0]?.payload
   return (
     <div className="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-xs">
       <p className="text-gray-400 mb-1">{label}</p>
