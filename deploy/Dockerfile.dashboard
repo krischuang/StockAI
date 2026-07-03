@@ -7,6 +7,12 @@ COPY dashboard/package.json dashboard/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY dashboard/. .
+
+# Next.js inlines NEXT_PUBLIC_* vars into the client bundle at build time, so
+# this must be passed as a build ARG (not a runtime `environment:` entry) —
+# it's the browser-facing URL of the api service, e.g. http://<EC2_PUBLIC_IP>:8000.
+ARG NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 RUN pnpm build
 
 EXPOSE 3000

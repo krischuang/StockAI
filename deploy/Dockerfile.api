@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY quant_platform ./quant_platform
 COPY scripts ./scripts
+COPY live_trader ./live_trader
 
 # quant_platform/config.yaml points at quant_platform/state/platform.db by
 # default — mount a volume there (see docker-compose.yml) so the SQLite DB

@@ -57,6 +57,7 @@ services:
       ENABLE_SCHEDULER: "0"
       IBKR_GATEWAY_URL: ${IBKR_GATEWAY_URL:-}
       IBKR_ACCOUNT_ID: ${IBKR_ACCOUNT_ID:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
     ports:
       - "8000:8000"
     volumes:
@@ -73,6 +74,11 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.dashboard
+      args:
+        # Browser-facing URL of the `api` service. Must be reachable from the
+        # USER'S BROWSER, not just from inside the Docker network — so this
+        # is the EC2 instance's public IP/DNS, never "localhost" or "api".
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     restart: unless-stopped
     depends_on:
       - api

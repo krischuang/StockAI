@@ -115,9 +115,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# CORS_ALLOWED_ORIGINS lets an EC2 deployment allow its public dashboard URL
+# (e.g. "http://<EC2_PUBLIC_IP>:3000") in addition to the local dev origins,
+# since the browser enforces CORS based on the origin it's actually loaded from.
+_extra_origins = [
+    origin.strip()
+    for origin in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", *_extra_origins],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
