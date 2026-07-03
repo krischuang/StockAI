@@ -120,6 +120,9 @@ from ..execution.readiness import LiveReadinessPipeline, LiveReadinessStage
 from ..execution.safety import SafetyConfig
 from ..governance.lifecycle_manager import AutonomousLifecycleManager, StrategyLifecycleState
 from ..paper_trading.session_runner import run_step
+from ..portfolio_risk import allocator as portfolio_allocator
+from ..portfolio_risk import ledger as portfolio_ledger
+from ..portfolio_risk.risk_limits import ExposureTracker, PortfolioRiskLimits, check_portfolio_circuit_breaker
 from ..shadow.session import ShadowSessionManager
 from ..shadow.session_runner import run_shadow_step
 from ..strategy_discovery.definitions import (
@@ -143,6 +146,7 @@ PIPELINE_STEPS = [
     "shadow_trading_step",
     "shadow_decay_check",
     "ibkr_paper_eligibility_check",
+    "portfolio_allocation_and_risk_check",
     "ibkr_paper_order_generation",
     "ibkr_paper_order_submission",
     "ibkr_paper_sync",
@@ -753,6 +757,10 @@ class PipelineOrchestrator:
         if step == "ibkr_paper_eligibility_check":
             return await asyncio.to_thread(
                 self._step_ibkr_paper_eligibility_check, job_id, context
+            )
+        if step == "portfolio_allocation_and_risk_check":
+            return await asyncio.to_thread(
+                self._step_portfolio_allocation_and_risk_check, job_id, context
             )
         if step == "ibkr_paper_order_generation":
             return await asyncio.to_thread(
@@ -1642,6 +1650,132 @@ class PipelineOrchestrator:
             "not_eligible": len(not_eligible), "dry_run": dry_run,
         }
 
+    # ── Portfolio Allocation & Risk Check (Phase 5.0) ─────────────────────────
+
+    def _step_portfolio_allocation_and_risk_check(self, job_id: str, context: dict) -> dict:
+        """
+        Runs immediately before ibkr_paper_order_generation. Three jobs:
+          1. Materialize any new IBKR-paper fills from the *prior* cycle's
+             sync/reconciliation into the append-only ledger (this cycle's
+             own ibkr_paper_sync/ibkr_reconciliation haven't run yet).
+          2. Check the portfolio-wide daily/weekly/monthly loss circuit
+             breaker; if tripped, every strategy is zeroed for today with one
+             shared rejection row (not one per strategy).
+          3. Compute per-strategy capital allocations for the same
+             IB_PAPER_ELIGIBLE/ACTIVE universe ibkr_paper_order_generation
+             queries, and attach them to context for that step to consume.
+
+        Idempotent by trading_date (allocations UPSERT, ledger entries dedupe
+        by order_id/synthetic key, equity snapshot upserts by date) — safe to
+        rerun the same day.
+
+        Accepted limitation: profitability_validation runs AFTER this step in
+        the same cycle (step 17 of 22), so allocation decisions here reflect
+        the PRIOR day's persisted validation result, not today's. A strategy
+        that fails validation today only gets hard-zeroed starting tomorrow's
+        run — the same one-cycle lag live_readiness_evaluation already
+        accepts for the same reason (see [[phase49_profitability_validation]]
+        in project memory / that step's own docstring).
+
+        Never places or evaluates real orders; never touches
+        IBKRLiveBrokerAdapter.
+        """
+        dry_run = context.get("__dry_run__", False)
+        trading_date = date.today().isoformat()
+
+        cfg = database.get_portfolio_risk_config()
+        if not cfg.get("enabled", 1):
+            return {
+                "portfolio_allocation_checked": False,
+                "strategies_allocated": 0, "strategies_zero_allocated": 0,
+                "portfolio_risk_rejections": 0, "total_recommended_capital": 0.0,
+                "gross_exposure_after_allocation": 0.0, "net_exposure_after_allocation": 0.0,
+                "skipped": True, "skipped_reason": "portfolio risk config disabled — legacy sizing in effect",
+                "dry_run": dry_run, "errors": [], "allocations_by_strategy": {},
+            }
+
+        limits = PortfolioRiskLimits.from_dict(cfg.get("limits_json") or {})
+        weights = cfg.get("allocation_weights_json") or {}
+        errors: list[str] = []
+        rejections_written = 0
+
+        ledger_result = {}
+        if not dry_run:
+            try:
+                ledger_result = portfolio_ledger.materialize_new_fills(job_id, trading_date)
+            except Exception as exc:
+                errors.append(f"ledger_materialize: {exc}")
+                logger.warning("[portfolio_allocation_and_risk_check] ledger materialization failed: %s", exc)
+
+        try:
+            halted, halt_reason = check_portfolio_circuit_breaker(limits)
+        except Exception as exc:
+            halted, halt_reason = False, ""
+            errors.append(f"circuit_breaker_check: {exc}")
+
+        if halted and not dry_run:
+            database.save_portfolio_risk_rejection({
+                "job_id": job_id, "trading_date": trading_date, "strategy_id": None,
+                "stage": "preorder", "limit_type": halt_reason,
+                "reason": f"portfolio circuit breaker tripped: {halt_reason}",
+            })
+            rejections_written += 1
+
+        candidates = (
+            database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ELIGIBLE.value, limit=200, exclude_dry_run=True)
+            + database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ACTIVE.value, limit=200, exclude_dry_run=True)
+        )
+        strategy_ids = [c["id"] for c in candidates]
+
+        equity, _equity_source = portfolio_ledger.resolve_current_equity()
+        cash_reserve_pct = float(cfg.get("cash_reserve_pct", 0.05) or 0.05)
+        total_allocatable = max(0.0, equity * (1.0 - cash_reserve_pct))
+
+        try:
+            allocations = portfolio_allocator.compute_allocations(
+                strategy_ids, total_allocatable, limits, trading_date,
+                weights=weights, portfolio_halted=halted, halt_reason=halt_reason,
+            )
+        except Exception as exc:
+            allocations = []
+            errors.append(f"compute_allocations: {exc}")
+            logger.exception("[portfolio_allocation_and_risk_check] allocation computation failed")
+
+        allocations_by_strategy: dict[str, dict] = {}
+        for a in allocations:
+            a_dict = a.to_dict()
+            allocations_by_strategy[a.strategy_id] = a_dict
+            if not dry_run:
+                try:
+                    database.save_portfolio_allocation({**a_dict, "job_id": job_id})
+                except Exception as exc:
+                    errors.append(f"{a.strategy_id[:8]}: save_portfolio_allocation failed: {exc}")
+
+        zero_n = sum(1 for a in allocations if a.hard_zero or a.recommended_capital <= 0)
+        total_recommended_capital = sum(a.recommended_capital for a in allocations)
+
+        logger.info(
+            "Portfolio allocation & risk check: strategies=%d allocated=%d zero=%d "
+            "total_recommended_capital=%.2f halted=%s dry_run=%s",
+            len(allocations), len(allocations) - zero_n, zero_n,
+            total_recommended_capital, halted, dry_run,
+        )
+        return {
+            "portfolio_allocation_checked": True,
+            "strategies_allocated": len(allocations) - zero_n,
+            "strategies_zero_allocated": zero_n,
+            "portfolio_risk_rejections": rejections_written,
+            "total_recommended_capital": total_recommended_capital,
+            "gross_exposure_after_allocation": total_recommended_capital,
+            "net_exposure_after_allocation": total_recommended_capital,
+            "ledger": ledger_result,
+            "portfolio_halted": halted,
+            "dry_run": dry_run,
+            "errors": errors,
+            "allocations_by_strategy": allocations_by_strategy,
+            "limits": limits.to_dict(),
+        }
+
     # ── Step 12: IBKR Paper Order Generation ──────────────────────────────────
 
     def _step_ibkr_paper_order_generation(self, job_id: str, context: dict) -> dict:
@@ -1668,10 +1802,16 @@ class PipelineOrchestrator:
         trading_date = date.today().isoformat()
         decisions_generated = 0
         errors: list[str] = []
+        allocations_by_strategy = context.get("portfolio_allocation_and_risk_check", {}).get(
+            "allocations_by_strategy", {}
+        )
 
         for candidate in candidates:
             try:
-                decisions = ibkr_paper_pipeline.generate_decisions(candidate, adapter, trading_date=trading_date)
+                allocation = allocations_by_strategy.get(candidate["id"])
+                decisions = ibkr_paper_pipeline.generate_decisions(
+                    candidate, adapter, trading_date=trading_date, allocation=allocation,
+                )
                 decisions_generated += sum(1 for d in decisions if d.get("status") == "generated")
             except Exception as exc:
                 err = f"{candidate['id'][:8]}: {exc}"
@@ -1714,9 +1854,17 @@ class PipelineOrchestrator:
         submitted = 0
         errors: list[str] = []
 
+        exposure_tracker = self._build_exposure_tracker(trading_date)
+        allocations_by_strategy = context.get("portfolio_allocation_and_risk_check", {}).get(
+            "allocations_by_strategy", {}
+        )
+
         for decision in pending:
             try:
-                result = ibkr_paper_pipeline.submit_decision(decision, adapter, svc)
+                strategy_caps = allocations_by_strategy.get(decision.get("strategy_id"))
+                result = ibkr_paper_pipeline.submit_decision(
+                    decision, adapter, svc, exposure_tracker=exposure_tracker, strategy_caps=strategy_caps,
+                )
                 if result.get("submitted"):
                     submitted += 1
                 elif result.get("reason") in ("gateway_unreachable", "not_authenticated"):
@@ -1726,6 +1874,15 @@ class PipelineOrchestrator:
                         strategy_id,
                         ibkr_order_error_count=int(state.get("ibkr_order_error_count", 0)) + 1,
                     )
+                elif result.get("reason") == "portfolio_risk_rejected":
+                    database.save_portfolio_risk_rejection({
+                        "job_id": job_id, "trading_date": trading_date,
+                        "strategy_id": decision.get("strategy_id"), "symbol": decision.get("symbol"),
+                        "decision_id": decision.get("id"), "stage": "submission_loop",
+                        "limit_type": result.get("limit_type", ""),
+                        "requested_notional": float(decision.get("quantity", 0)) * float(decision.get("estimated_price", 0)),
+                        "reason": result.get("detail", ""),
+                    })
             except Exception as exc:
                 err = f"{decision.get('strategy_id', '')[:8]}: {exc}"
                 errors.append(err)
@@ -1738,7 +1895,50 @@ class PipelineOrchestrator:
         return {
             "submitted": submitted, "evaluated": len(pending),
             "errors": errors, "dry_run": dry_run,
+            **exposure_tracker.snapshot(),
         }
+
+    @staticmethod
+    def _build_exposure_tracker(trading_date: str) -> "ExposureTracker":
+        """
+        Seeds an ExposureTracker for this run's submission loop from the
+        latest known equity plus today's already-submitted/filled orders —
+        so a mid-day manual rerun doesn't reset exposure tracking to zero.
+        """
+        cfg = database.get_portfolio_risk_config()
+        limits = PortfolioRiskLimits.from_dict(cfg.get("limits_json") or {})
+        equity, _source = portfolio_ledger.resolve_current_equity()
+
+        gross_by_symbol: dict[str, float] = {}
+        gross_by_strategy: dict[str, float] = {}
+        gross_total = 0.0
+        net_total = 0.0
+        symbols_seen: set[str] = set()
+
+        today_orders = [
+            o for o in database.get_ibkr_paper_orders(limit=1000)
+            if o.get("trading_date") == trading_date and o.get("status") in ("submitted", "filled")
+        ]
+        decisions_by_id = {d["id"]: d for d in database.get_ibkr_paper_decisions(trading_date=trading_date, limit=1000)}
+        for order in today_orders:
+            dec = decisions_by_id.get(order.get("decision_id"))
+            if not dec or not dec.get("order_side"):
+                continue
+            notional = float(dec.get("quantity", 0)) * float(dec.get("estimated_price", 0))
+            symbol = order["symbol"]
+            strategy_id = order["strategy_id"]
+            gross_by_symbol[symbol] = gross_by_symbol.get(symbol, 0.0) + notional
+            gross_by_strategy[strategy_id] = gross_by_strategy.get(strategy_id, 0.0) + notional
+            gross_total += notional
+            net_total += notional if dec["order_side"] == "buy" else -notional
+            symbols_seen.add(symbol)
+
+        return ExposureTracker(
+            limits, starting_equity=equity,
+            opening_gross_by_symbol=gross_by_symbol, opening_gross_by_strategy=gross_by_strategy,
+            opening_gross_total=gross_total, opening_net_total=net_total,
+            opening_positions_count=len(symbols_seen),
+        )
 
     # ── Step 14: IBKR Paper Sync ───────────────────────────────────────────────
 
@@ -2503,6 +2703,7 @@ class PipelineOrchestrator:
         shadow_step_ctx   = context.get("shadow_trading_step", {})
         shadow_decay_ctx  = context.get("shadow_decay_check", {})
         ibkr_elig_ctx     = context.get("ibkr_paper_eligibility_check", {})
+        portfolio_alloc_ctx = context.get("portfolio_allocation_and_risk_check", {})
         ibkr_gen_ctx      = context.get("ibkr_paper_order_generation", {})
         ibkr_sub_ctx      = context.get("ibkr_paper_order_submission", {})
         ibkr_sync_ctx     = context.get("ibkr_paper_sync", {})
@@ -2532,6 +2733,7 @@ class PipelineOrchestrator:
         pt_errors = pt_ctx.get("errors", [])
         error_log.extend(pt_errors)
         error_log.extend(shadow_step_ctx.get("errors", []))
+        error_log.extend(portfolio_alloc_ctx.get("errors", []))
         error_log.extend(ibkr_gen_ctx.get("errors", []))
         error_log.extend(ibkr_sub_ctx.get("errors", []))
 
@@ -2553,6 +2755,17 @@ class PipelineOrchestrator:
             "shadow_sessions_degraded": shadow_decay_ctx.get("degraded", 0),
             "shadow_sessions_ok":      shadow_decay_ctx.get("ok", 0),
             "ibkr_paper_eligible":     ibkr_elig_ctx.get("eligible", 0),
+            "portfolio_allocation_checked": portfolio_alloc_ctx.get("portfolio_allocation_checked", False),
+            "strategies_allocated":    portfolio_alloc_ctx.get("strategies_allocated", 0),
+            "strategies_zero_allocated": portfolio_alloc_ctx.get("strategies_zero_allocated", 0),
+            "portfolio_risk_rejections": portfolio_alloc_ctx.get("portfolio_risk_rejections", 0),
+            "total_recommended_capital": portfolio_alloc_ctx.get("total_recommended_capital", 0.0),
+            "gross_exposure_after_allocation": ibkr_sub_ctx.get(
+                "gross_exposure", portfolio_alloc_ctx.get("gross_exposure_after_allocation", 0.0)
+            ),
+            "net_exposure_after_allocation": ibkr_sub_ctx.get(
+                "net_exposure", portfolio_alloc_ctx.get("net_exposure_after_allocation", 0.0)
+            ),
             "ibkr_decisions_generated": ibkr_gen_ctx.get("decisions_generated", 0),
             "ibkr_orders_submitted":   ibkr_sub_ctx.get("submitted", 0),
             "ibkr_sync_ok":            bool(ibkr_sync_ctx.get("synced", False)),
