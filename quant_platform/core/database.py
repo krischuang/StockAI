@@ -38,6 +38,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_hygiene_v1(conn)
         _upgrade_schema_ibkr_paper_v1(conn)
         _upgrade_schema_profitability_v1(conn)
+        _upgrade_schema_portfolio_risk_v1(conn)
 
 
 @contextmanager
@@ -4317,6 +4318,381 @@ def get_profitability_validations(strategy_id: str, limit: int = 20) -> list[dic
         rows = conn.execute(
             "SELECT * FROM profitability_validations WHERE strategy_id=? ORDER BY trading_date DESC LIMIT ?",
             (strategy_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Portfolio risk, capital allocation & ledger (Phase 5.0) ─────────────────
+
+def _upgrade_schema_portfolio_risk_v1(conn: sqlite3.Connection) -> None:
+    """
+    Phase 5.0 — portfolio-level capital allocation, risk limits, and an
+    append-only paper-trading ledger. All new tables; no live-trading path.
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS portfolio_allocations (
+            id                       TEXT PRIMARY KEY,
+            strategy_id              TEXT NOT NULL,
+            trading_date             TEXT NOT NULL,
+            recommended_capital      REAL NOT NULL DEFAULT 0,
+            recommended_weight       REAL NOT NULL DEFAULT 0,
+            max_position_notional    REAL NOT NULL DEFAULT 0,
+            max_daily_order_notional REAL NOT NULL DEFAULT 0,
+            composite_score          REAL NOT NULL DEFAULT 0,
+            hard_zero                INTEGER NOT NULL DEFAULT 0,
+            hard_zero_reason         TEXT NOT NULL DEFAULT '',
+            allocation_reason        TEXT NOT NULL DEFAULT '[]',
+            allocation_risk_flags    TEXT NOT NULL DEFAULT '[]',
+            job_id                   TEXT NOT NULL DEFAULT '',
+            created_at               TEXT NOT NULL,
+            UNIQUE(strategy_id, trading_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_portfolio_allocations_date
+            ON portfolio_allocations(trading_date DESC);
+
+        CREATE TABLE IF NOT EXISTS portfolio_risk_config (
+            id                      TEXT PRIMARY KEY DEFAULT 'default',
+            limits_json             TEXT NOT NULL DEFAULT '{}',
+            allocation_weights_json TEXT NOT NULL DEFAULT '{}',
+            cash_reserve_pct        REAL NOT NULL DEFAULT 0.05,
+            default_starting_capital REAL NOT NULL DEFAULT 100000.0,
+            enabled                 INTEGER NOT NULL DEFAULT 1,
+            updated_at              TEXT
+        );
+        INSERT OR IGNORE INTO portfolio_risk_config(id) VALUES('default');
+
+        CREATE TABLE IF NOT EXISTS portfolio_risk_rejections (
+            id                  TEXT PRIMARY KEY,
+            job_id              TEXT NOT NULL DEFAULT '',
+            trading_date        TEXT NOT NULL,
+            strategy_id         TEXT,
+            symbol              TEXT NOT NULL DEFAULT '',
+            decision_id         TEXT,
+            stage               TEXT NOT NULL,
+            limit_type          TEXT NOT NULL,
+            requested_notional  REAL NOT NULL DEFAULT 0,
+            limit_value         REAL NOT NULL DEFAULT 0,
+            reason              TEXT NOT NULL DEFAULT '',
+            created_at          TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_portfolio_risk_rejections_date
+            ON portfolio_risk_rejections(trading_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_portfolio_risk_rejections_strategy
+            ON portfolio_risk_rejections(strategy_id, trading_date DESC);
+
+        CREATE TABLE IF NOT EXISTS portfolio_ledger_entries (
+            id             TEXT PRIMARY KEY,
+            entry_type     TEXT NOT NULL,
+            trading_date   TEXT NOT NULL,
+            strategy_id    TEXT,
+            symbol         TEXT NOT NULL DEFAULT '',
+            order_id       TEXT,
+            quantity       REAL NOT NULL DEFAULT 0,
+            price          REAL NOT NULL DEFAULT 0,
+            amount         REAL NOT NULL DEFAULT 0,
+            dedupe_key     TEXT NOT NULL UNIQUE,
+            metadata       TEXT NOT NULL DEFAULT '{}',
+            created_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_portfolio_ledger_date_strategy
+            ON portfolio_ledger_entries(trading_date, strategy_id);
+        CREATE INDEX IF NOT EXISTS idx_portfolio_ledger_order
+            ON portfolio_ledger_entries(order_id);
+
+        CREATE TABLE IF NOT EXISTS portfolio_equity_snapshots (
+            id                TEXT PRIMARY KEY,
+            trading_date      TEXT NOT NULL UNIQUE,
+            equity            REAL NOT NULL DEFAULT 0,
+            cash              REAL NOT NULL DEFAULT 0,
+            gross_exposure    REAL NOT NULL DEFAULT 0,
+            net_exposure      REAL NOT NULL DEFAULT 0,
+            realized_pnl_cum  REAL NOT NULL DEFAULT 0,
+            unrealized_pnl    REAL NOT NULL DEFAULT 0,
+            daily_return      REAL NOT NULL DEFAULT 0,
+            drawdown          REAL NOT NULL DEFAULT 0,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_portfolio_equity_date
+            ON portfolio_equity_snapshots(trading_date DESC);
+    """)
+
+
+# ── Portfolio allocations ────────────────────────────────────────────────────
+
+def save_portfolio_allocation(data: dict) -> str:
+    """Idempotent by (strategy_id, trading_date): same-day rerun UPDATEs in place."""
+    aid = data.get("id") or str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO portfolio_allocations
+               (id, strategy_id, trading_date, recommended_capital, recommended_weight,
+                max_position_notional, max_daily_order_notional, composite_score,
+                hard_zero, hard_zero_reason, allocation_reason, allocation_risk_flags,
+                job_id, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(strategy_id, trading_date) DO UPDATE SET
+                 recommended_capital=excluded.recommended_capital,
+                 recommended_weight=excluded.recommended_weight,
+                 max_position_notional=excluded.max_position_notional,
+                 max_daily_order_notional=excluded.max_daily_order_notional,
+                 composite_score=excluded.composite_score,
+                 hard_zero=excluded.hard_zero,
+                 hard_zero_reason=excluded.hard_zero_reason,
+                 allocation_reason=excluded.allocation_reason,
+                 allocation_risk_flags=excluded.allocation_risk_flags,
+                 job_id=excluded.job_id,
+                 created_at=excluded.created_at""",
+            (
+                aid, data["strategy_id"], data["trading_date"],
+                data.get("recommended_capital", 0), data.get("recommended_weight", 0),
+                data.get("max_position_notional", 0), data.get("max_daily_order_notional", 0),
+                data.get("composite_score", 0),
+                1 if data.get("hard_zero") else 0, data.get("hard_zero_reason", ""),
+                json.dumps(data.get("allocation_reason", [])),
+                json.dumps(data.get("allocation_risk_flags", [])),
+                data.get("job_id", ""), datetime.utcnow().isoformat(),
+            ),
+        )
+        row = conn.execute(
+            "SELECT id FROM portfolio_allocations WHERE strategy_id=? AND trading_date=?",
+            (data["strategy_id"], data["trading_date"]),
+        ).fetchone()
+    return row["id"] if row else aid
+
+
+def get_portfolio_allocation(strategy_id: str, trading_date: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM portfolio_allocations WHERE strategy_id=? AND trading_date=?",
+            (strategy_id, trading_date),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_latest_portfolio_allocations(trading_date: str | None = None) -> list[dict]:
+    """All strategies' allocations for the given date, or the most recent date on record."""
+    with _connect() as conn:
+        if trading_date is None:
+            row = conn.execute("SELECT MAX(trading_date) AS d FROM portfolio_allocations").fetchone()
+            trading_date = row["d"] if row else None
+        if trading_date is None:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM portfolio_allocations WHERE trading_date=? ORDER BY recommended_capital DESC",
+            (trading_date,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_portfolio_allocation_history(strategy_id: str, limit: int = 60) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM portfolio_allocations WHERE strategy_id=? ORDER BY trading_date DESC LIMIT ?",
+            (strategy_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Portfolio risk config ────────────────────────────────────────────────────
+
+def get_portfolio_risk_config() -> dict:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM portfolio_risk_config WHERE id='default'").fetchone()
+    return _row_to_dict(row) if row else {}
+
+
+def update_portfolio_risk_config(**fields) -> None:
+    if not fields:
+        return
+    values = [json.dumps(v) if isinstance(v, (dict, list)) else v for v in fields.values()]
+    with _connect() as conn:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(
+            f"UPDATE portfolio_risk_config SET {set_clause}, updated_at=? WHERE id='default'",
+            values + [datetime.utcnow().isoformat()],
+        )
+
+
+# ── Portfolio risk rejections (append-only) ─────────────────────────────────
+
+def save_portfolio_risk_rejection(data: dict) -> str:
+    rid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO portfolio_risk_rejections
+               (id, job_id, trading_date, strategy_id, symbol, decision_id, stage,
+                limit_type, requested_notional, limit_value, reason, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                rid, data.get("job_id", ""), data["trading_date"], data.get("strategy_id"),
+                data.get("symbol", ""), data.get("decision_id"), data["stage"],
+                data["limit_type"], data.get("requested_notional", 0),
+                data.get("limit_value", 0), data.get("reason", ""),
+                datetime.utcnow().isoformat(),
+            ),
+        )
+    return rid
+
+
+def get_portfolio_risk_rejections(
+    strategy_id: str | None = None, trading_date: str | None = None, limit: int = 200
+) -> list[dict]:
+    conditions, params = [], []
+    if strategy_id:
+        conditions.append("strategy_id=?"); params.append(strategy_id)
+    if trading_date:
+        conditions.append("trading_date=?"); params.append(trading_date)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM portfolio_risk_rejections {where} ORDER BY created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Portfolio ledger (append-only, with in-place upsert for recomputed types) ─
+
+def save_portfolio_ledger_entry(data: dict) -> str | None:
+    """
+    INSERT for immutable entry types (FILL/COMMISSION/REALIZED_PNL) — ignored
+    (returns None) if dedupe_key already exists. UPSERT for recomputed-in-place
+    types (UNREALIZED_PNL/EQUITY_SNAPSHOT-derived rows), keyed by dedupe_key.
+    """
+    lid = data.get("id") or str(uuid.uuid4())
+    entry_type = data["entry_type"]
+    recomputed = entry_type in ("UNREALIZED_PNL",)
+    with _connect() as conn:
+        if recomputed:
+            conn.execute(
+                """INSERT INTO portfolio_ledger_entries
+                   (id, entry_type, trading_date, strategy_id, symbol, order_id,
+                    quantity, price, amount, dedupe_key, metadata, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(dedupe_key) DO UPDATE SET
+                     quantity=excluded.quantity, price=excluded.price,
+                     amount=excluded.amount, metadata=excluded.metadata,
+                     created_at=excluded.created_at""",
+                (
+                    lid, entry_type, data["trading_date"], data.get("strategy_id"),
+                    data.get("symbol", ""), data.get("order_id"),
+                    data.get("quantity", 0), data.get("price", 0), data.get("amount", 0),
+                    data["dedupe_key"], json.dumps(data.get("metadata", {})),
+                    datetime.utcnow().isoformat(),
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM portfolio_ledger_entries WHERE dedupe_key=?", (data["dedupe_key"],)
+            ).fetchone()
+            return row["id"] if row else lid
+        else:
+            existing = conn.execute(
+                "SELECT id FROM portfolio_ledger_entries WHERE dedupe_key=?", (data["dedupe_key"],)
+            ).fetchone()
+            if existing:
+                return None
+            conn.execute(
+                """INSERT INTO portfolio_ledger_entries
+                   (id, entry_type, trading_date, strategy_id, symbol, order_id,
+                    quantity, price, amount, dedupe_key, metadata, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    lid, entry_type, data["trading_date"], data.get("strategy_id"),
+                    data.get("symbol", ""), data.get("order_id"),
+                    data.get("quantity", 0), data.get("price", 0), data.get("amount", 0),
+                    data["dedupe_key"], json.dumps(data.get("metadata", {})),
+                    datetime.utcnow().isoformat(),
+                ),
+            )
+            return lid
+
+
+def get_portfolio_ledger_entries(
+    strategy_id: str | None = None, symbol: str | None = None, entry_type: str | None = None,
+    start_date: str | None = None, end_date: str | None = None, limit: int = 500,
+) -> list[dict]:
+    conditions, params = [], []
+    if strategy_id:
+        conditions.append("strategy_id=?"); params.append(strategy_id)
+    if symbol:
+        conditions.append("symbol=?"); params.append(symbol)
+    if entry_type:
+        conditions.append("entry_type=?"); params.append(entry_type)
+    if start_date:
+        conditions.append("trading_date>=?"); params.append(start_date)
+    if end_date:
+        conditions.append("trading_date<=?"); params.append(end_date)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM portfolio_ledger_entries {where} ORDER BY trading_date DESC, created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_ledger_processed_order_ids() -> set[str]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT order_id FROM portfolio_ledger_entries "
+            "WHERE entry_type='FILL' AND order_id IS NOT NULL"
+        ).fetchall()
+    return {r["order_id"] for r in rows}
+
+
+# ── Portfolio equity snapshots ───────────────────────────────────────────────
+
+def save_portfolio_equity_snapshot(data: dict) -> str:
+    """Idempotent by trading_date: safe to recompute/overwrite same-day."""
+    sid = data.get("id") or str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO portfolio_equity_snapshots
+               (id, trading_date, equity, cash, gross_exposure, net_exposure,
+                realized_pnl_cum, unrealized_pnl, daily_return, drawdown, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(trading_date) DO UPDATE SET
+                 equity=excluded.equity, cash=excluded.cash,
+                 gross_exposure=excluded.gross_exposure, net_exposure=excluded.net_exposure,
+                 realized_pnl_cum=excluded.realized_pnl_cum, unrealized_pnl=excluded.unrealized_pnl,
+                 daily_return=excluded.daily_return, drawdown=excluded.drawdown,
+                 updated_at=excluded.updated_at""",
+            (
+                sid, data["trading_date"], data.get("equity", 0), data.get("cash", 0),
+                data.get("gross_exposure", 0), data.get("net_exposure", 0),
+                data.get("realized_pnl_cum", 0), data.get("unrealized_pnl", 0),
+                data.get("daily_return", 0), data.get("drawdown", 0), now, now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT id FROM portfolio_equity_snapshots WHERE trading_date=?", (data["trading_date"],)
+        ).fetchone()
+    return row["id"] if row else sid
+
+
+def get_latest_portfolio_equity_snapshot() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM portfolio_equity_snapshots ORDER BY trading_date DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_portfolio_equity_snapshots(
+    start_date: str | None = None, end_date: str | None = None, limit: int = 500,
+) -> list[dict]:
+    conditions, params = [], []
+    if start_date:
+        conditions.append("trading_date>=?"); params.append(start_date)
+    if end_date:
+        conditions.append("trading_date<=?"); params.append(end_date)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM portfolio_equity_snapshots {where} ORDER BY trading_date ASC LIMIT ?",
+            params + [limit],
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
