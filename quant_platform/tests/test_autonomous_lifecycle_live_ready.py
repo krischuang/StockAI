@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sys
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -32,6 +32,7 @@ _YF_STUB.download.return_value = pd.DataFrame()
 sys.modules.setdefault("yfinance", _YF_STUB)
 
 from quant_platform.core import database
+from quant_platform.core.timeutils import now_syd
 from quant_platform.autonomous import orchestrator as orchestrator_mod
 from quant_platform.autonomous.orchestrator import PipelineOrchestrator, PIPELINE_STEPS
 from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
@@ -104,7 +105,7 @@ def _make_active_paper_session(
     last_error: str = "",
 ) -> dict:
     session = db.create_paper_session(strategy_candidate_id=candidate_id, initial_cash=100_000.0)
-    started_at = (datetime.utcnow() - timedelta(days=days)).isoformat()
+    started_at = (now_syd() - timedelta(days=days)).isoformat()
     db.update_paper_session(session["id"], {
         "status": "ACTIVE",
         "started_at": started_at,
@@ -529,7 +530,7 @@ def _make_shadow_session_with_metrics(db, cid: str, *, n_sell_fills: int = 5, ne
         universe=["AAPL"], starting_capital=100_000.0,
     )
     equity = 100_000.0
-    base_day = datetime.utcnow() - timedelta(days=6)
+    base_day = now_syd() - timedelta(days=6)
     for i in range(6):
         equity -= 500 if net_pnl_negative else -200
         day = (base_day + timedelta(days=i)).date().isoformat()

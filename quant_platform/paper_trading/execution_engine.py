@@ -7,13 +7,14 @@ from __future__ import annotations
 import logging
 import math
 import uuid
-from datetime import datetime
+
+from ..core.timeutils import now_syd, now_syd_iso, parse_syd
 
 logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
-    return datetime.utcnow().isoformat()
+    return now_syd_iso()
 
 
 # ── Position sizing ───────────────────────────────────────────────────────────
@@ -152,8 +153,8 @@ def simulate_sell(
     net_pnl    = gross_pnl - fee
 
     try:
-        opened       = datetime.fromisoformat(position["opened_at"][:19])
-        holding_days = max(0, (datetime.utcnow() - opened).days)
+        opened       = parse_syd(position["opened_at"])
+        holding_days = max(0, (now_syd() - opened).days)
     except Exception:
         holding_days = 0
 

@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
 
+from ....core.timeutils import now_syd_iso
 from ..base import (
     Account,
     BaseBroker,
@@ -205,7 +205,7 @@ class IBKRPaperBroker(BaseBroker):
             status=status,
             filled_quantity=float(confirmation.get("filled", 0) or 0),
             avg_fill_price=float(confirmation.get("avg_price", 0) or 0),
-            submitted_at=datetime.utcnow().isoformat(),
+            submitted_at=now_syd_iso(),
             notes=str(confirmation.get("text", "")),
         )
         logger.info("IBKR paper order %s: %s %s %g → %s",
@@ -301,5 +301,5 @@ class IBKRPaperBroker(BaseBroker):
             stop_price=stop_price,
             status=OrderStatus.REJECTED,
             notes=reason,
-            submitted_at=datetime.utcnow().isoformat(),
+            submitted_at=now_syd_iso(),
         )

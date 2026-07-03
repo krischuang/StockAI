@@ -4,6 +4,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from ..core import database
+from ..core.timeutils import today_syd
 from ..governance.framework import get_framework
 
 router = APIRouter(prefix="/api/fund", tags=["fund"])
@@ -38,11 +39,10 @@ class SnapshotRequest(BaseModel):
 
 @router.post("/snapshot")
 def save_snapshot(req: SnapshotRequest):
-    from datetime import datetime
     snap = req.dict()
     snap["governance_mode"] = get_framework().mode.value
     if not snap.get("snapshot_date"):
-        snap["snapshot_date"] = datetime.utcnow().date().isoformat()
+        snap["snapshot_date"] = today_syd().isoformat()
     database.save_fund_snapshot(snap)
     return {"saved": True, "snapshot_date": snap["snapshot_date"]}
 

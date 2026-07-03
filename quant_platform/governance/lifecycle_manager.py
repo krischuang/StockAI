@@ -37,10 +37,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +132,7 @@ class LifecycleEvent:
     to_state: StrategyLifecycleState
     reason: str
     triggered_by: str = "system"
-    occurred_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    occurred_at: str = field(default_factory=lambda: now_syd_iso())
 
     def to_dict(self) -> dict:
         return {

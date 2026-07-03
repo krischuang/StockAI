@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from quant_platform.core import database
+from quant_platform.core.timeutils import now_syd, today_syd
 from quant_platform.execution.costs import CostConfig
 from quant_platform.analytics.after_cost_performance import (
     NormalizedTrade,
@@ -54,7 +54,7 @@ def _paper_trade(session_id: str, entry_price: float, exit_price: float, qty: fl
         "entry_time": "2024-01-01T00:00:00", "exit_time": "2024-01-05T00:00:00",
         "gross_pnl": (exit_price - entry_price) * qty, "net_pnl": (exit_price - entry_price) * qty,
         "fee": 0.0, "slippage": 0.0, "return_pct": 0.0, "holding_days": 4,
-        "exit_reason": "signal", "created_at": datetime.utcnow().isoformat(),
+        "exit_reason": "signal", "created_at": now_syd().isoformat(),
     })
 
 
@@ -65,7 +65,7 @@ def _paper_order(session_id: str, status: str) -> None:
         "filled_price": 100.0 if status == "FILLED" else None, "status": status,
         "reject_reason": "" if status == "FILLED" else "insufficient cash",
         "simulated_fee": 0.0, "simulated_slippage": 0.0,
-        "created_at": datetime.utcnow().isoformat(), "filled_at": None,
+        "created_at": now_syd().isoformat(), "filled_at": None,
     })
 
 

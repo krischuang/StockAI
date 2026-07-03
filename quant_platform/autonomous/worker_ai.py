@@ -25,10 +25,10 @@ from __future__ import annotations
 import uuid
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..governance.framework import GovernanceFramework, ActionType, get_framework
 
 logger = logging.getLogger(__name__)
@@ -166,7 +166,7 @@ class WorkerAI:
             created_by=created_by,
             assigned_to=assigned_to,
             priority=priority,
-            created_at=datetime.utcnow().isoformat(),
+            created_at=now_syd_iso(),
         )
         database.save_worker_task(task.to_dict())
         logger.info("WorkerAI task created: %s (%s)", task.task_id, task.title)
@@ -177,7 +177,7 @@ class WorkerAI:
         if not raw:
             return None
         raw["status"] = TaskStatus.RUNNING.value
-        raw["started_at"] = datetime.utcnow().isoformat()
+        raw["started_at"] = now_syd_iso()
         database.update_worker_task(task_id, raw)
         return self._task_from_dict(raw)
 
@@ -188,7 +188,7 @@ class WorkerAI:
         if not raw:
             return None
         raw["status"] = (TaskStatus.COMPLETED if not error else TaskStatus.FAILED).value
-        raw["completed_at"] = datetime.utcnow().isoformat()
+        raw["completed_at"] = now_syd_iso()
         raw["output"] = output
         raw["error"] = error
         database.update_worker_task(task_id, raw)
@@ -221,7 +221,7 @@ class WorkerAI:
 
         report = {
             "report_id": str(uuid.uuid4()),
-            "generated_at": datetime.utcnow().isoformat(),
+            "generated_at": now_syd_iso(),
             "cycle_id": cycle_id,
             "current_regime": regime,
             "total_alphas_reviewed": len(alphas),
@@ -256,7 +256,7 @@ class WorkerAI:
             proposed_changes=proposed_changes,
             expected_impact=expected_impact,
             status=ProposalStatus.PENDING,
-            created_at=datetime.utcnow().isoformat(),
+            created_at=now_syd_iso(),
         )
 
         # Route through governance — cannot be self-approved

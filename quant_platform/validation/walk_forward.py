@@ -20,11 +20,11 @@ stability_score) exist specifically to catch that.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
+from ..core.timeutils import now_syd_iso
 from ..execution.costs import CostConfig
 from ..research.metrics import compute_metrics
 from ..strategy_discovery.backtest_runner import _simulate
@@ -101,7 +101,7 @@ class WalkForwardResult:
 
     insufficient_data: bool = False
     notes: list[str] = field(default_factory=list)
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    evaluated_at: str = field(default_factory=lambda: now_syd_iso())
 
     def to_dict(self) -> dict:
         return {

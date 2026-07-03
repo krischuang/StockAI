@@ -2,10 +2,11 @@
 
 import logging
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import yaml
+
+from quant_platform.core.timeutils import now_syd, now_syd_iso
 
 from . import cache as redis_cache
 from .data import fetch_universe
@@ -26,7 +27,7 @@ def load_config() -> dict:
 def run_once(dry_run: bool = False) -> dict:
     """Execute one full trading cycle. Returns summary dict."""
     cfg = load_config()
-    logger.info("=== Daily trading run started at %s ===", datetime.utcnow().isoformat())
+    logger.info("=== Daily trading run started at %s ===", now_syd_iso())
 
     # 1. Fetch market data
     stocks = cfg["universe"]["stocks"]
@@ -64,7 +65,7 @@ def run_once(dry_run: bool = False) -> dict:
     if risk.is_halted(portfolio):
         logger.warning("Trading halted due to excessive drawdown.")
         summary = portfolio.summary(prices)
-        generate_report(summary, [], [], datetime.utcnow())
+        generate_report(summary, [], [], now_syd())
         return summary
 
     # 4. Check stop-loss / take-profit on existing positions
@@ -106,7 +107,7 @@ def run_once(dry_run: bool = False) -> dict:
 
     # 9. Report
     summary = portfolio.summary(prices)
-    generate_report(summary, all_decisions, signals, datetime.utcnow())
+    generate_report(summary, all_decisions, signals, now_syd())
 
     logger.info("=== Run complete. Equity: $%.2f (%.2f%%) ===",
                 summary["equity"], summary["total_return_pct"])

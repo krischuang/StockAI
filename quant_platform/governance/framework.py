@@ -31,10 +31,10 @@ from __future__ import annotations
 import uuid
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ class GovernanceFramework:
             "from_mode": old.value,
             "to_mode": self._mode.value,
             "changed_by": changed_by,
-            "occurred_at": datetime.utcnow().isoformat(),
+            "occurred_at": now_syd_iso(),
         })
         logger.info("Governance mode changed %s → %s by %s", old, self._mode, changed_by)
 
@@ -176,7 +176,7 @@ class GovernanceFramework:
         """
         at = ActionType(action_type)
         item_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
 
         auto_approved = self._should_auto_approve(at)
         status = ApprovalStatus.AUTO if auto_approved else ApprovalStatus.PENDING
@@ -209,7 +209,7 @@ class GovernanceFramework:
             return None
         raw["status"] = ApprovalStatus.APPROVED.value
         raw["reviewed_by"] = reviewed_by
-        raw["reviewed_at"] = datetime.utcnow().isoformat()
+        raw["reviewed_at"] = now_syd_iso()
         raw["review_notes"] = notes
         database.update_governance_item(item_id, raw)
         logger.info("Governance item %s approved by %s", item_id, reviewed_by)
@@ -222,7 +222,7 @@ class GovernanceFramework:
             return None
         raw["status"] = ApprovalStatus.REJECTED.value
         raw["reviewed_by"] = reviewed_by
-        raw["reviewed_at"] = datetime.utcnow().isoformat()
+        raw["reviewed_at"] = now_syd_iso()
         raw["review_notes"] = notes
         database.update_governance_item(item_id, raw)
         logger.info("Governance item %s rejected by %s", item_id, reviewed_by)

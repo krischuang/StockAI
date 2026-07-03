@@ -26,11 +26,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ class LifecycleTransition:
     from_state: AlphaLifecycleState
     to_state: AlphaLifecycleState
     reason: str
-    triggered_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    triggered_at: str = field(default_factory=now_syd_iso)
 
 
 # ── Manager ───────────────────────────────────────────────────────────────────

@@ -25,10 +25,10 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from .brokers.base import (
     Account,
     BaseBroker,
@@ -339,7 +339,7 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
                     "symbol": symbol, "side": side.value, "quantity": quantity,
                     "price": 0.0, "order_value": 0.0, "strategy_id": "",
                     "mode": self.mode.value, "violations": [reason],
-                    "rejected_at": datetime.utcnow().isoformat(),
+                    "rejected_at": now_syd_iso(),
                 })
             except Exception:
                 pass
@@ -347,7 +347,7 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
                 order_id="", symbol=symbol, side=side, order_type=order_type,
                 quantity=quantity, limit_price=None, stop_price=None,
                 status=OrderStatus.REJECTED, notes=reason,
-                submitted_at=datetime.utcnow().isoformat(),
+                submitted_at=now_syd_iso(),
             )
         return self._ibkr.place_order(
             symbol=symbol, side=side, quantity=quantity,
@@ -542,7 +542,7 @@ class ExecutionService:
                 stop_price=stop_price,
                 status=OrderStatus.REJECTED,
                 notes=safety_result.rejection_reason,
-                submitted_at=datetime.utcnow().isoformat(),
+                submitted_at=now_syd_iso(),
             )
             self._save_audit(
                 request_id, strategy_id, rejected_order, safety_result,
@@ -576,7 +576,7 @@ class ExecutionService:
                 stop_price=stop_price,
                 status=OrderStatus.REJECTED,
                 notes=str(exc),
-                submitted_at=datetime.utcnow().isoformat(),
+                submitted_at=now_syd_iso(),
             )
             self._save_audit(
                 request_id, strategy_id, rejected_order, safety_result,

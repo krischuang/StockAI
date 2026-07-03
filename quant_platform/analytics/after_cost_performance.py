@@ -32,12 +32,12 @@ already stores closed round-trip trades directly.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..execution.costs import CostConfig
 from ..research.metrics import compute_metrics
 
@@ -106,7 +106,7 @@ class AfterCostResult:
 
     insufficient_data: bool = False
     notes: list[str] = field(default_factory=list)
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    evaluated_at: str = field(default_factory=now_syd_iso)
 
     def to_dict(self) -> dict:
         return {

@@ -41,7 +41,7 @@ except ImportError:
     pass
 import traceback
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +54,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ..core import cache, database
+from ..core.timeutils import now_syd_iso, today_syd
+from ..core.logging_utils import configure_sydney_logging
 from ..execution.safety import load_kill_switch_from_db
 from ..autonomous.scheduler import get_scheduler
 from .alpha_gen_router import alpha_gen_router
@@ -78,6 +80,7 @@ from .paper_trading_router import router as paper_trading_router
 from .autonomous_os_router import router as autonomous_os_router
 from .portfolio_risk_router import router as portfolio_risk_router
 
+configure_sydney_logging(level=os.environ.get("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger(__name__)
 
 _CONFIG: dict = {}
@@ -449,7 +452,7 @@ async def _trader_background_task() -> None:
                     "status": "error",
                     "output": "",
                     "error": "Trader run timed out after 5 minutes",
-                    "finished_at": datetime.utcnow().isoformat(),
+                    "finished_at": now_syd_iso(),
                 }
                 return
             output = stdout.decode(errors="replace")
@@ -458,21 +461,21 @@ async def _trader_background_task() -> None:
                     "status": "error",
                     "output": output[-4000:],
                     "error": f"Process exited with code {proc.returncode}",
-                    "finished_at": datetime.utcnow().isoformat(),
+                    "finished_at": now_syd_iso(),
                 }
             else:
                 _last_run = {
                     "status": "ok",
                     "output": output[-4000:],
                     "error": "",
-                    "finished_at": datetime.utcnow().isoformat(),
+                    "finished_at": now_syd_iso(),
                 }
         except Exception:
             _last_run = {
                 "status": "error",
                 "output": "",
                 "error": traceback.format_exc(),
-                "finished_at": datetime.utcnow().isoformat(),
+                "finished_at": now_syd_iso(),
             }
 
 
@@ -882,8 +885,8 @@ class SimpleBacktestRequest(BaseModel):
 @app.post("/api/backtest/run")
 def run_simple_backtest(req: SimpleBacktestRequest):
     sym      = req.symbol.upper().strip()
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=730)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=730)).isoformat()
 
     try:
         df = _bt_load_df(sym, start_dt, end_dt)
@@ -928,8 +931,8 @@ class BacktestCompareRequest(BaseModel):
 @app.post("/api/backtest/compare")
 def compare_strategies(req: BacktestCompareRequest):
     sym      = req.symbol.upper().strip()
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=730)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=730)).isoformat()
 
     try:
         df = _bt_load_df(sym, start_dt, end_dt)
@@ -999,8 +1002,8 @@ class WalkForwardRequest(BaseModel):
 @app.post("/api/backtest/walk-forward")
 def walk_forward_backtest(req: WalkForwardRequest):
     sym      = req.symbol.upper().strip()
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1460)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1460)).isoformat()
 
     try:
         df = _bt_load_df(sym, start_dt, end_dt)
@@ -1078,8 +1081,8 @@ class DualMomentumRequest(BaseModel):
 
 @app.post("/api/backtest/dual-momentum")
 def dual_momentum_backtest(req: DualMomentumRequest):
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1825)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1825)).isoformat()
     syms     = [req.symbol1.upper(), req.symbol2.upper(), req.cash_proxy.upper()]
 
     dfs: dict[str, pd.Series] = {}
@@ -1153,8 +1156,8 @@ class RiskParityRequest(BaseModel):
 
 @app.post("/api/backtest/risk-parity")
 def risk_parity_backtest(req: RiskParityRequest):
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1825)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1825)).isoformat()
     syms     = [s.upper() for s in req.symbols[:8]]
     if len(syms) < 2:
         raise HTTPException(status_code=400, detail="Need at least 2 symbols")
@@ -1501,8 +1504,8 @@ _PT_STRATEGY_FNS: dict[str, object] = {
 
 @app.post("/api/portfolio/backtest")
 def portfolio_backtest(req: PortfolioBacktestRequest):
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1825)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1825)).isoformat()
 
     syms = [s.upper().strip() for s in req.universe[:20] if s.strip()]
     bm   = req.benchmark.upper().strip()
@@ -1603,8 +1606,8 @@ class MonteCarloRequest(BaseModel):
 @app.post("/api/backtest/monte-carlo")
 def monte_carlo_backtest(req: MonteCarloRequest):
     sym    = req.symbol.upper().strip()
-    end_dt = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1825)).isoformat()
+    end_dt = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1825)).isoformat()
 
     try:
         df = _bt_load_df(sym, start_dt, end_dt)
@@ -2132,8 +2135,8 @@ class AutoAnalyzeRequest(BaseModel):
 @app.post("/api/backtest/auto-analyze")
 def auto_analyze(req: AutoAnalyzeRequest):
     sym      = req.symbol.upper().strip()
-    end_dt   = req.end_date   or date.today().isoformat()
-    start_dt = req.start_date or (date.today() - timedelta(days=1460)).isoformat()
+    end_dt   = req.end_date   or today_syd().isoformat()
+    start_dt = req.start_date or (today_syd() - timedelta(days=1460)).isoformat()
 
     try:
         df = _bt_load_df(sym, start_dt, end_dt)
@@ -2281,7 +2284,7 @@ async def stream_stock_price(symbol: str):
                     "prev_close": round(prev, 4),
                     "change": round(change, 4),
                     "change_pct": round(change_pct, 4),
-                    "timestamp": __import__("datetime").datetime.utcnow().isoformat() + "Z",
+                    "timestamp": now_syd_iso(),
                 }
             except Exception as exc:
                 payload = {"symbol": sym, "error": str(exc)}

@@ -1,8 +1,8 @@
 """Paper broker — simulated fills for research and paper trading."""
 
 import uuid
-from datetime import datetime
 
+from ...core.timeutils import now_syd_iso
 from .base import Account, BaseBroker, Order, OrderSide, OrderStatus, OrderType, Position
 
 
@@ -41,7 +41,7 @@ class PaperBroker(BaseBroker):
                 order_type=order_type, quantity=quantity,
                 limit_price=limit_price, stop_price=stop_price,
                 status=OrderStatus.REJECTED, notes="No price available",
-                submitted_at=datetime.utcnow().isoformat(),
+                submitted_at=now_syd_iso(),
             )
             self._orders[oid] = order
             return order
@@ -60,7 +60,7 @@ class PaperBroker(BaseBroker):
                     limit_price=limit_price, stop_price=stop_price,
                     status=OrderStatus.REJECTED,
                     notes=f"Insufficient cash: need {total_cost:.2f}, have {self.cash:.2f}",
-                    submitted_at=datetime.utcnow().isoformat(),
+                    submitted_at=now_syd_iso(),
                 )
                 self._orders[oid] = order
                 return order
@@ -81,7 +81,7 @@ class PaperBroker(BaseBroker):
                     order_type=order_type, quantity=quantity,
                     limit_price=limit_price, stop_price=stop_price,
                     status=OrderStatus.REJECTED, notes="No position to sell",
-                    submitted_at=datetime.utcnow().isoformat(),
+                    submitted_at=now_syd_iso(),
                 )
                 self._orders[oid] = order
                 return order
@@ -100,8 +100,8 @@ class PaperBroker(BaseBroker):
             status=OrderStatus.FILLED,
             filled_quantity=quantity, avg_fill_price=exec_price,
             commission=comm,
-            submitted_at=datetime.utcnow().isoformat(),
-            filled_at=datetime.utcnow().isoformat(),
+            submitted_at=now_syd_iso(),
+            filled_at=now_syd_iso(),
         )
         self._orders[oid] = order
         return order

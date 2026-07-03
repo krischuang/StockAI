@@ -11,9 +11,9 @@ Shadow mode is the final validation stage before real capital is deployed.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 
 from ...core import database
+from ...core.timeutils import now_syd_iso
 from .base import Account, BaseBroker, Order, OrderSide, OrderStatus, OrderType, Position
 
 
@@ -60,7 +60,7 @@ class ShadowBroker(BaseBroker):
         stop_price: float | None = None,
     ) -> Order:
         oid = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
         price = self._prices.get(symbol, 0.0)
 
         if price <= 0:

@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +144,6 @@ class AlphaTracker:
                 strategy_id, drift, old_status, new_status,
             )
 
-        from datetime import datetime
         return AlphaTrackingState(
             strategy_id=strategy_id,
             expected_sharpe=expected_sharpe,
@@ -156,7 +156,7 @@ class AlphaTracker:
             actual_win_rate=actual_win_rate,
             drift_score=drift,
             status=new_status,
-            last_updated=datetime.utcnow().isoformat(),
+            last_updated=now_syd_iso(),
         )
 
     def get_state(self, strategy_id: str) -> AlphaTrackingState | None:

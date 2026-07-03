@@ -30,10 +30,10 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..factor_discovery.engine import FactorDiscoveryEngine, DEFAULT_UNIVERSE
 from ..regime.detector import RegimeDetector
 from ..regime.router import RegimeRouter
@@ -126,7 +126,7 @@ class AutonomousResearchAgent:
 
         # Update global status
         _loop_status.cycle_count += 1
-        _loop_status.last_cycle_at = datetime.utcnow().isoformat()
+        _loop_status.last_cycle_at = now_syd_iso()
         _loop_status.last_report_id = report.report_id if report else ""
         _loop_status.total_generated += cycle_job.n_generated
         _loop_status.total_accepted += cycle_job.n_accepted

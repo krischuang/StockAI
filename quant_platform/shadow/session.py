@@ -18,11 +18,11 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import pandas as pd
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..execution.brokers.shadow import ShadowBroker
 from ..execution.brokers.base import OrderSide, OrderType
 
@@ -83,7 +83,7 @@ class ShadowSessionManager:
         slippage_pct: float = 0.001,
     ) -> ShadowSession:
         session_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
 
         database.create_shadow_session(
             session_id=session_id,

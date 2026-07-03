@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import numpy as np
 import pandas as pd
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ class AlphaDecayDetector:
 
     def run(self) -> DecayReport:
         """Check all live/approved alphas for decay signals."""
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
         signals: list[DecaySignal] = []
         retired_ids: list[str] = []
 
@@ -165,7 +166,7 @@ class AlphaDecayDetector:
         if len(rets) < 20:
             return []
 
-        now_str = datetime.utcnow().isoformat()
+        now_str = now_syd_iso()
 
         # 1. Rolling Sharpe
         recent = rets[-self.rolling_window:]

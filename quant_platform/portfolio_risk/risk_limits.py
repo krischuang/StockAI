@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from ..core import database
+from ..core.timeutils import now_syd
 
 # ── Rejection reason constants (also used as `limit_type` in DB rows) ──────
 
@@ -220,7 +221,7 @@ def check_portfolio_circuit_breaker(limits: PortfolioRiskLimits) -> tuple[bool, 
     try:
         latest_dt = datetime.fromisoformat(latest.get("trading_date", ""))
     except ValueError:
-        latest_dt = datetime.utcnow()
+        latest_dt = now_syd()
 
     def _equity_n_days_ago(n: int) -> float | None:
         cutoff = (latest_dt - timedelta(days=n)).date().isoformat()

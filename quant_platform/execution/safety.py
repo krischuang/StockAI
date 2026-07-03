@@ -28,6 +28,7 @@ from datetime import datetime, time
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from .modes import TradingMode
 
 logger = logging.getLogger(__name__)
@@ -289,7 +290,7 @@ class SafetyGuardrails:
             "strategy_id": strategy_id,
             "mode": mode.value,
             "violations": violations,
-            "rejected_at": datetime.utcnow().isoformat(),
+            "rejected_at": now_syd_iso(),
         })
         logger.warning(
             "Safety violation [%s %s %g @ %.2f]: %s",

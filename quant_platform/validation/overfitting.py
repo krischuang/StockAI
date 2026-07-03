@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
+
+from ..core.timeutils import now_syd_iso
 
 DEFAULT_NEAR_DUPLICATE_DISTANCE_THRESHOLD = 0.15   # param distance below which two candidates are "neighbors"
 DEFAULT_OVERCROWDING_FAMILY_SIZE = 5                # family size at which overcrowding_score saturates to 1.0
@@ -57,7 +58,7 @@ class OverfittingResult:
     nearest_neighbor_ids: list[str] = field(default_factory=list)
     lone_survivor_of_crowd: bool = False
     notes: list[str] = field(default_factory=list)
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    evaluated_at: str = field(default_factory=lambda: now_syd_iso())
 
     def to_dict(self) -> dict:
         return {

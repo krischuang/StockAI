@@ -17,7 +17,6 @@ import logging
 import math
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -30,6 +29,7 @@ from ..alpha_engine.generator import AlphaGenerator
 from ..alpha_engine.scorer import compute_quality_score
 from ..alpha_engine.validator import validate_alpha_df, validate_backtest
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +244,7 @@ class FactorDiscoveryEngine:
             job_id=job_id,
             status="running",
             n_target=n_alphas,
-            started_at=datetime.utcnow().isoformat(),
+            started_at=now_syd_iso(),
         )
 
         database.save_discovery_job(job_id, "running", self.universe, n_alphas)
@@ -295,7 +295,7 @@ class FactorDiscoveryEngine:
             ]
 
             job.status = "completed"
-            job.completed_at = datetime.utcnow().isoformat()
+            job.completed_at = now_syd_iso()
             database.update_discovery_job(job_id, job.status, job.n_generated,
                                           job.n_accepted, job.completed_at)
             logger.info(
@@ -306,7 +306,7 @@ class FactorDiscoveryEngine:
         except Exception as exc:
             job.status = "failed"
             job.error = str(exc)
-            job.completed_at = datetime.utcnow().isoformat()
+            job.completed_at = now_syd_iso()
             database.update_discovery_job(job_id, "failed", job.n_generated,
                                           job.n_accepted, job.completed_at, str(exc))
             logger.exception("Cycle %s failed", job_id)

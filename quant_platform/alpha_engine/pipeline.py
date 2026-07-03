@@ -32,11 +32,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 import numpy as np
 
+from ..core.timeutils import now_syd_iso
 from .backtester import backtest_alpha
 from .formula import Node
 from .scorer import compute_quality_score
@@ -99,7 +99,7 @@ class PipelineResult:
     quality_score: float
     stage_outcomes: list[StageOutcome]
     metrics: dict
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    evaluated_at: str = field(default_factory=now_syd_iso)
 
     def to_dict(self) -> dict:
         return {

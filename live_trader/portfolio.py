@@ -3,8 +3,9 @@
 import json
 import logging
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
 from pathlib import Path
+
+from quant_platform.core.timeutils import now_syd_iso, today_syd
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +92,11 @@ class Portfolio:
             new_avg = (old.shares * old.avg_cost + shares * price) / new_shares
             self.positions[symbol] = Position(symbol, new_shares, new_avg, old.opened_at)
         else:
-            self.positions[symbol] = Position(symbol, shares, price, datetime.utcnow().date().isoformat())
+            self.positions[symbol] = Position(symbol, shares, price, today_syd().isoformat())
 
         trade = Trade(symbol=symbol, action="buy", shares=shares, price=price,
                       total=-total_cost, commission=commission, reason=reason,
-                      timestamp=datetime.utcnow().isoformat())
+                      timestamp=now_syd_iso())
         self.trades.append(trade)
         logger.info("BUY  %-10s  %.4f shares @ $%.4f  (comm $%.2f)", symbol, shares, price, commission)
         return trade
@@ -118,7 +119,7 @@ class Portfolio:
 
         trade = Trade(symbol=symbol, action="sell", shares=shares, price=price,
                       total=proceeds, commission=commission, reason=reason,
-                      timestamp=datetime.utcnow().isoformat())
+                      timestamp=now_syd_iso())
         self.trades.append(trade)
         pnl = (price - position.avg_cost) * shares - commission
         logger.info("SELL %-10s  %.4f shares @ $%.4f  P&L $%.2f", symbol, shares, price, pnl)
@@ -131,7 +132,7 @@ class Portfolio:
         """Record today's equity to history and update peak."""
         equity = self.total_equity_with_prices(prices)
         self.equity_history.append({
-            "date": datetime.utcnow().date().isoformat(),
+            "date": today_syd().isoformat(),
             "equity": round(equity, 2),
             "cash": round(self.cash, 2),
             "positions": len([p for p in self.positions.values() if p.shares > 0]),

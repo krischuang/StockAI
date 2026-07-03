@@ -19,7 +19,6 @@ Strategy lifecycle:  research → backtesting → paper → approved → live �
 
 import json
 import logging
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +26,8 @@ import pandas as pd
 import yfinance as yf
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
+
+from ..core.timeutils import now_syd_iso
 
 from ..core import database
 from ..governance.strategy_governor import StrategyGovernor, StrategyStatus
@@ -342,7 +343,7 @@ def run_alpha(req: AlphaRunRequest):
         "universe": req.universe,
         "top_n": req.top_n,
         "factor_weights": req.factor_weights,
-        "generated_at": datetime.utcnow().isoformat(),
+        "generated_at": now_syd_iso(),
     }
 
 
@@ -448,5 +449,5 @@ def construct_portfolio(req: ConstructRequest):
             for k, v in meta.items()
         },
         "top_positions": [[s, round(w, 4)] for s, w in allocation.top_positions(10)],
-        "computed_at": datetime.utcnow().isoformat(),
+        "computed_at": now_syd_iso(),
     }

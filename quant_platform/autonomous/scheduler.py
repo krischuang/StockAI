@@ -6,7 +6,7 @@ trigger a scheduled pipeline run.
 
 Features
 ────────
-- Configurable daily schedule (HH:MM UTC, or any valid IANA timezone via zoneinfo)
+- Configurable daily schedule (HH:MM Australia/Sydney local time)
 - Weekend opt-out
 - Dry-run default
 - Overlapping-job prevention (records a SKIPPED event instead)
@@ -19,11 +19,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 from ..core import database
+from ..core.timeutils import now_syd, now_syd_iso, parse_syd
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _now_str() -> str:
-    return datetime.utcnow().isoformat()
+    return now_syd_iso()
 
 
 def _parse_hhmm(schedule_time: str) -> tuple[int, int]:
@@ -40,7 +40,7 @@ def _parse_hhmm(schedule_time: str) -> tuple[int, int]:
     return int(parts[0]), int(parts[1])
 
 
-def _next_weekday(dt: datetime) -> datetime:
+def _next_weekday(dt):
     """Advance dt forward until it lands on Mon-Fri."""
     while dt.weekday() >= 5:
         dt += timedelta(days=1)
@@ -121,7 +121,7 @@ class AutonomousScheduler:
 
     def get_next_run_at(self) -> str | None:
         """
-        Compute the next scheduled run datetime (UTC ISO string).
+        Compute the next scheduled run datetime (Australia/Sydney ISO string).
 
         Returns None if the schedule is disabled or not configured.
         """
@@ -143,7 +143,7 @@ class AutonomousScheduler:
             logger.warning("get_next_run_at: invalid schedule_time %r", schedule_time)
             return None
 
-        now = datetime.utcnow()
+        now = now_syd()
         candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
         # If today's run is still in the future, use it; otherwise roll to tomorrow
@@ -200,12 +200,12 @@ class AutonomousScheduler:
                     )
                     if heartbeat_str:
                         try:
-                            last_beat = datetime.fromisoformat(heartbeat_str)
+                            last_beat = parse_syd(heartbeat_str)
                         except ValueError:
                             last_beat = None
                         if last_beat is not None:
                             age_minutes = (
-                                datetime.utcnow() - last_beat
+                                now_syd() - last_beat
                             ).total_seconds() / 60.0
                             if age_minutes > max_runtime:
                                 logger.warning(
@@ -237,7 +237,7 @@ class AutonomousScheduler:
             logger.warning("_tick: invalid schedule_time %r", schedule_time)
             return
 
-        now = datetime.utcnow()
+        now = now_syd()
 
         if now.hour != sched_hour or now.minute != sched_minute:
             return

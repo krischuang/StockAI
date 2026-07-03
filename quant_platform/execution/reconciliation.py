@@ -26,9 +26,9 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ class ReconciliationService:
         ReconciliationReport — persisted to DB before returning.
         """
         run_id = str(uuid.uuid4())
-        run_at = datetime.utcnow().isoformat()
+        run_at = now_syd_iso()
         account_id = getattr(adapter, "account_id", "")
         warnings: list[ReconciliationWarning] = []
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import sqlite3
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from quant_platform.core import database
+from quant_platform.core.timeutils import now_syd, today_syd
 from quant_platform.portfolio_risk.allocator import (
     DEFAULT_ALLOCATION_WEIGHTS,
     compute_allocations,
@@ -89,7 +89,7 @@ class TestScoreStrategyHardZeroGates:
     def test_missing_profitability_validation_zeroes_allocation(self):
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle=None, profitability=None,
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         assert hard_zero is True
         assert reason == "no_profitability_validation"
@@ -99,7 +99,7 @@ class TestScoreStrategyHardZeroGates:
         profitability["passed"] = False
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle=None, profitability=profitability,
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         assert hard_zero is True
         assert reason == "failed_profitability_validation"
@@ -109,7 +109,7 @@ class TestScoreStrategyHardZeroGates:
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle={"status": state},
             profitability=_passing_profitability(), ibkr_state=_mature_ibkr_state(),
-            recent_events=[], now=datetime.utcnow(),
+            recent_events=[], now=now_syd(),
         )
         assert hard_zero is True
         assert reason == f"lifecycle_state={state}"
@@ -120,7 +120,7 @@ class TestScoreStrategyHardZeroGates:
     def test_ib_paper_degraded_or_paused_status_zeroes_allocation(self, status):
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": status}, lifecycle=None, profitability=_passing_profitability(),
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         assert hard_zero is True
         assert reason == f"strategy_status={status}"
@@ -129,7 +129,7 @@ class TestScoreStrategyHardZeroGates:
         profitability = _passing_profitability(overfitting_risk_level="EXTREME")
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle=None, profitability=profitability,
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         assert hard_zero is True
         assert reason == "overfitting_extreme"
@@ -138,7 +138,7 @@ class TestScoreStrategyHardZeroGates:
         score, reasons, flags, hard_zero, reason = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle={"status": "shadow"},
             profitability=_passing_profitability(), ibkr_state=_mature_ibkr_state(),
-            recent_events=[], now=datetime.utcnow(),
+            recent_events=[], now=now_syd(),
         )
         assert hard_zero is False
         assert score > 0
@@ -149,38 +149,38 @@ class TestScoreStrategyGraduatedMultipliers:
         low_score, *_ = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle=None,
             profitability=_passing_profitability(overfitting_risk_level="LOW"),
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         high_score, *_ = score_strategy(
             {"id": "s1", "status": "IB_PAPER_ACTIVE"}, lifecycle=None,
             profitability=_passing_profitability(overfitting_risk_level="HIGH"),
-            ibkr_state=_mature_ibkr_state(), recent_events=[], now=datetime.utcnow(),
+            ibkr_state=_mature_ibkr_state(), recent_events=[], now=now_syd(),
         )
         assert 0 < high_score < low_score
 
     def test_medium_overfitting_between_low_and_high(self):
         low_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(overfitting_risk_level="LOW"),
-            _mature_ibkr_state(), [], datetime.utcnow(),
+            _mature_ibkr_state(), [], now_syd(),
         )
         med_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(overfitting_risk_level="MEDIUM"),
-            _mature_ibkr_state(), [], datetime.utcnow(),
+            _mature_ibkr_state(), [], now_syd(),
         )
         high_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(overfitting_risk_level="HIGH"),
-            _mature_ibkr_state(), [], datetime.utcnow(),
+            _mature_ibkr_state(), [], now_syd(),
         )
         assert high_score < med_score < low_score
 
     def test_new_strategy_age_ramp_reduces_score_but_nonzero(self):
         mature_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(), _mature_ibkr_state(ibkr_paper_days=90),
-            [], datetime.utcnow(),
+            [], now_syd(),
         )
         new_score, _, flags, hard_zero, _ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(), _mature_ibkr_state(ibkr_paper_days=1),
-            [], datetime.utcnow(),
+            [], now_syd(),
         )
         assert hard_zero is False
         assert 0 < new_score < mature_score
@@ -189,26 +189,26 @@ class TestScoreStrategyGraduatedMultipliers:
     def test_low_trade_count_reduces_confidence_multiplier(self):
         many_trades_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(trade_count=100),
-            _mature_ibkr_state(ibkr_paper_trades=100), [], datetime.utcnow(),
+            _mature_ibkr_state(ibkr_paper_trades=100), [], now_syd(),
         )
         few_trades_score, _, flags, _, _ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(trade_count=2),
-            _mature_ibkr_state(ibkr_paper_trades=2), [], datetime.utcnow(),
+            _mature_ibkr_state(ibkr_paper_trades=2), [], now_syd(),
         )
         assert few_trades_score < many_trades_score
         assert "LOW_TRADE_COUNT" in flags
 
     def test_recent_degradation_event_penalizes_score(self):
         clean_score, *_ = score_strategy(
-            {"id": "s1"}, None, _passing_profitability(), _mature_ibkr_state(), [], datetime.utcnow(),
+            {"id": "s1"}, None, _passing_profitability(), _mature_ibkr_state(), [], now_syd(),
         )
         recent_events = [{
             "event_type": "PROFITABILITY_VALIDATION_FAILED",
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": now_syd().isoformat(),
         }]
         penalized_score, _, flags, _, _ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(), _mature_ibkr_state(),
-            recent_events, datetime.utcnow(),
+            recent_events, now_syd(),
         )
         assert penalized_score < clean_score
         assert "RECENT_DEGRADATION_EVENT" in flags
@@ -216,11 +216,11 @@ class TestScoreStrategyGraduatedMultipliers:
     def test_no_reconciliation_history_flagged_and_reduces_score(self):
         with_history_score, *_ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(),
-            _mature_ibkr_state(ibkr_reconciliation_clean_days=20), [], datetime.utcnow(),
+            _mature_ibkr_state(ibkr_reconciliation_clean_days=20), [], now_syd(),
         )
         no_history_score, _, flags, _, _ = score_strategy(
             {"id": "s1"}, None, _passing_profitability(),
-            _mature_ibkr_state(ibkr_reconciliation_clean_days=0), [], datetime.utcnow(),
+            _mature_ibkr_state(ibkr_reconciliation_clean_days=0), [], now_syd(),
         )
         assert no_history_score < with_history_score
         assert "NO_RECONCILIATION_HISTORY" in flags

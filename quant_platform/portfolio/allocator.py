@@ -28,11 +28,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
 import numpy as np
+
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class AllocationResult:
     expected_drawdown: float
     portfolio_sharpe: float
     metadata: dict = field(default_factory=dict)
-    allocated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    allocated_at: str = field(default_factory=lambda: now_syd_iso())
 
     def to_dict(self) -> dict:
         return {

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from ..core import database
+from ..core.timeutils import now_syd
 from ..governance.lifecycle_manager import StrategyLifecycleState
 from ..strategy_discovery.definitions import StrategyStatus
 from ..validation.overfitting import RISK_EXTREME, RISK_HIGH, RISK_LOW, RISK_MEDIUM
@@ -240,7 +241,7 @@ def compute_allocations(
     Orchestrates fetch -> score -> hard-zero gates -> weight normalization ->
     per-strategy cap with water-filling redistribution -> global gross cap.
     """
-    now = datetime.utcnow()
+    now = now_syd()
     results: list[AllocationResult] = []
     scored: list[tuple[str, float, list[str], list[str], bool, str]] = []
 

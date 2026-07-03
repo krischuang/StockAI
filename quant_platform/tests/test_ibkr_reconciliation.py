@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -33,6 +32,7 @@ _YF_STUB.download.return_value = pd.DataFrame()
 sys.modules.setdefault("yfinance", _YF_STUB)
 
 from quant_platform.core import database
+from quant_platform.core.timeutils import now_syd, today_syd
 from quant_platform.execution import ibkr_paper_pipeline as pipe
 from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
 from quant_platform.execution.brokers.base import (
@@ -80,7 +80,7 @@ def _mock_svc(approved: bool = True, status: OrderStatus = OrderStatus.FILLED, o
 
 def _make_decision(db, strategy_id: str = None, symbol: str = "AAPL", trading_date: str = None) -> dict:
     strategy_id = strategy_id or str(uuid.uuid4())
-    trading_date = trading_date or datetime.utcnow().date().isoformat()
+    trading_date = trading_date or today_syd().isoformat()
     decision = {
         "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
         "symbol": symbol, "signal": "BUY", "signal_version": "1",
@@ -280,7 +280,7 @@ class TestAuthGate:
 class TestSync:
     def test_sync_marks_no_longer_open_order_as_filled(self, db):
         strategy_id = str(uuid.uuid4())
-        trading_date = datetime.utcnow().date().isoformat()
+        trading_date = today_syd().isoformat()
         decision = _make_decision(db, strategy_id=strategy_id, trading_date=trading_date)
         order_id = db.save_ibkr_paper_order({
             "decision_id": decision["id"], "strategy_id": strategy_id,
@@ -302,7 +302,7 @@ class TestSync:
 
     def test_sync_leaves_still_open_order_unchanged(self, db):
         strategy_id = str(uuid.uuid4())
-        trading_date = datetime.utcnow().date().isoformat()
+        trading_date = today_syd().isoformat()
         decision = _make_decision(db, strategy_id=strategy_id, trading_date=trading_date)
         db.save_ibkr_paper_order({
             "decision_id": decision["id"], "strategy_id": strategy_id,
@@ -342,7 +342,7 @@ class TestSync:
 
 class TestReconciliation:
     def _filled_order(self, db, strategy_id, symbol, qty, side, price="100.0"):
-        trading_date = datetime.utcnow().date().isoformat()
+        trading_date = today_syd().isoformat()
         decision = {
             "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
             "symbol": symbol, "signal": "BUY" if side == "buy" else "SELL", "signal_version": "1",

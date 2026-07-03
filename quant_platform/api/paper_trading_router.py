@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..paper_trading.definitions import (
     DEFAULT_SESSION_CONFIG,
     DEFAULT_INITIAL_CASH,
@@ -155,7 +156,7 @@ def update_session_status(session_id: str, req: StatusUpdateRequest):
             f"Allowed: {allowed}",
         )
 
-    fields: dict = {"status": req.status, "updated_at": __import__("datetime").datetime.utcnow().isoformat()}
+    fields: dict = {"status": req.status, "updated_at": now_syd_iso()}
     if req.status in ("COMPLETED", "FAILED"):
         fields["ended_at"] = fields["updated_at"]
 

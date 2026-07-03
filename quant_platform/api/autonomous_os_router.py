@@ -36,12 +36,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 
+from ..core.timeutils import now_syd_iso
 from ..autonomous.orchestrator import (
     DEFAULT_N_STRATEGIES,
     DEFAULT_THRESHOLDS,
@@ -410,7 +410,7 @@ def approve_recommendation(rec_id: str, req: ReviewRequest):
     database.update_autonomous_recommendation(
         rec_id,
         status="approved",
-        reviewed_at=datetime.utcnow().isoformat(),
+        reviewed_at=now_syd_iso(),
         reviewed_by=req.reviewed_by,
     )
     return {"id": rec_id, "status": "approved", "reviewed_by": req.reviewed_by}
@@ -430,7 +430,7 @@ def reject_recommendation(rec_id: str, req: ReviewRequest):
     database.update_autonomous_recommendation(
         rec_id,
         status="rejected",
-        reviewed_at=datetime.utcnow().isoformat(),
+        reviewed_at=now_syd_iso(),
         reviewed_by=req.reviewed_by,
     )
     return {"id": rec_id, "status": "rejected", "reviewed_by": req.reviewed_by}

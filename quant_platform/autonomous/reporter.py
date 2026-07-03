@@ -19,10 +19,10 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ class ResearchReporter:
         regime_state: Any | None,   # RegimeState
     ) -> ResearchReport:
         report_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
 
         summary = self._build_summary(cycle_job, decay_report)
         top_new = self._build_top_alphas(cycle_job)

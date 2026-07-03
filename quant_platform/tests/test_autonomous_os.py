@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 
@@ -58,6 +58,7 @@ sys.modules["yfinance"] = _YF_STUB
 
 # ── import under test ─────────────────────────────────────────────────────────
 from quant_platform.core import database
+from quant_platform.core.timeutils import now_syd
 from quant_platform.autonomous.orchestrator import (
     DEFAULT_THRESHOLDS,
     PIPELINE_STEPS,
@@ -708,7 +709,9 @@ class TestDatabaseCRUD:
     def test_get_schedule_config_returns_default_config(self, db):
         config = db.get_schedule_config()
         assert isinstance(config, dict)
-        assert config.get("enabled") == 0
+        # New deployments default to enabled=1 (safe-by-default only applied
+        # to already-existing installs, which keep whatever value they had).
+        assert config.get("enabled") == 1
 
     def test_update_schedule_config_updates_fields(self, db):
         db.update_schedule_config(enabled=1, schedule_time="08:00")
@@ -781,7 +784,7 @@ class TestDatabaseCRUD:
         job_id = db.create_autonomous_job()
         db.update_autonomous_job(job_id, status="running")
         # Simulate a very old heartbeat (5 hours ago)
-        old_hb = (datetime.utcnow() - timedelta(hours=5)).isoformat()
+        old_hb = (now_syd() - timedelta(hours=5)).isoformat()
         db.update_autonomous_job(job_id, heartbeat_at=old_hb)
         recovered = db.recover_stale_jobs(max_minutes=240)
         assert recovered >= 1
@@ -792,7 +795,7 @@ class TestDatabaseCRUD:
         job_id = db.create_autonomous_job()
         db.update_autonomous_job(job_id, status="running")
         # Very recent heartbeat — should NOT be recovered
-        recent_hb = datetime.utcnow().isoformat()
+        recent_hb = now_syd().isoformat()
         db.update_autonomous_job(job_id, heartbeat_at=recent_hb)
         recovered = db.recover_stale_jobs(max_minutes=240)
         assert recovered == 0
@@ -1229,14 +1232,14 @@ class TestDryRunDataHygiene:
     def test_cleanup_deletes_old_dry_run_candidates(self, db):
         """cleanup_dry_run_candidates deletes old dry_run=1 candidates."""
         import sqlite3
-        from datetime import datetime, timedelta
+        from datetime import timedelta
 
         run_id = str(uuid.uuid4())
         job_id = str(uuid.uuid4())
 
         # Insert a dry_run candidate with an old created_at
         cid = self._insert_candidate(db, run_id, dry_run=1, job_id=job_id)
-        old_ts = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        old_ts = (now_syd() - timedelta(days=40)).isoformat()
         conn = sqlite3.connect(db._DB_PATH)
         conn.execute("UPDATE strategy_candidates SET created_at=? WHERE id=?", (old_ts, cid))
         conn.commit()
@@ -1258,11 +1261,11 @@ class TestDryRunDataHygiene:
     def test_cleanup_never_deletes_production_candidates(self, db):
         """cleanup_dry_run_candidates never touches dry_run=0 candidates."""
         import sqlite3
-        from datetime import datetime, timedelta
+        from datetime import timedelta
 
         run_id = str(uuid.uuid4())
         cid = self._insert_candidate(db, run_id, dry_run=0)
-        old_ts = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        old_ts = (now_syd() - timedelta(days=40)).isoformat()
         conn = sqlite3.connect(db._DB_PATH)
         conn.execute("UPDATE strategy_candidates SET created_at=? WHERE id=?", (old_ts, cid))
         conn.commit()
@@ -1275,7 +1278,7 @@ class TestDryRunDataHygiene:
     def test_cleanup_skips_candidates_with_paper_sessions(self, db):
         """cleanup_dry_run_candidates keeps dry_run candidates that have paper sessions."""
         import sqlite3
-        from datetime import datetime, timedelta
+        from datetime import timedelta
 
         run_id = str(uuid.uuid4())
         cid = self._insert_candidate(db, run_id, dry_run=1)
@@ -1287,7 +1290,7 @@ class TestDryRunDataHygiene:
             notes="test",
         )
 
-        old_ts = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        old_ts = (now_syd() - timedelta(days=40)).isoformat()
         conn = sqlite3.connect(db._DB_PATH)
         conn.execute("UPDATE strategy_candidates SET created_at=? WHERE id=?", (old_ts, cid))
         conn.commit()
@@ -1300,7 +1303,7 @@ class TestDryRunDataHygiene:
     def test_cleanup_skips_candidates_referenced_by_production_recs(self, db):
         """cleanup_dry_run_candidates keeps candidates referenced by production (dry_run=0) recs."""
         import sqlite3
-        from datetime import datetime, timedelta
+        from datetime import timedelta
 
         run_id = str(uuid.uuid4())
         job_id = db.create_autonomous_job()
@@ -1317,7 +1320,7 @@ class TestDryRunDataHygiene:
             "dry_run":             0,  # production rec
         })
 
-        old_ts = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        old_ts = (now_syd() - timedelta(days=40)).isoformat()
         conn = sqlite3.connect(db._DB_PATH)
         conn.execute("UPDATE strategy_candidates SET created_at=? WHERE id=?", (old_ts, cid))
         conn.commit()
@@ -1329,7 +1332,7 @@ class TestDryRunDataHygiene:
     def test_cleanup_allows_deletion_when_only_dry_run_recs_exist(self, db):
         """cleanup_dry_run_candidates can delete candidate referenced only by dry_run recs."""
         import sqlite3
-        from datetime import datetime, timedelta
+        from datetime import timedelta
 
         run_id = str(uuid.uuid4())
         job_id = db.create_autonomous_job()
@@ -1346,7 +1349,7 @@ class TestDryRunDataHygiene:
             "dry_run":             1,  # dry run rec
         })
 
-        old_ts = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        old_ts = (now_syd() - timedelta(days=40)).isoformat()
         conn = sqlite3.connect(db._DB_PATH)
         conn.execute("UPDATE strategy_candidates SET created_at=? WHERE id=?", (old_ts, cid))
         conn.commit()

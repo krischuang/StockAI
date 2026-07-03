@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 
 
 # ── Enums / config ────────────────────────────────────────────────────────────
@@ -126,7 +126,7 @@ class StageResult:
     passed: bool
     score: float            # 0..1, 1 = perfect
     details: dict
-    evaluated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    evaluated_at: str = field(default_factory=lambda: now_syd_iso())
 
     def to_dict(self) -> dict:
         return {
@@ -248,7 +248,7 @@ class LiveReadinessPipeline:
         report = ReadinessReport(
             report_id=report_id,
             strategy_id=strategy_id,
-            generated_at=datetime.utcnow().isoformat(),
+            generated_at=now_syd_iso(),
             stage_results=results,
             overall_score=overall_score,
             approved_for_live=approved,
@@ -270,7 +270,7 @@ class LiveReadinessPipeline:
 
     def _evaluate_stage(self, stage: LiveReadinessStage, m: dict) -> StageResult:
         t = self.thresh
-        now = datetime.utcnow().isoformat()
+        now = now_syd_iso()
 
         # ── Stage 1: Backtest quality ─────────────────────────────────────────
         if stage == LiveReadinessStage.BACKTEST_QUALITY:

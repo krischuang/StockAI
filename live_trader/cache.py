@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from datetime import datetime
+from quant_platform.core.timeutils import now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ def push_signals(signals: list, strategy_name: str) -> None:
         return
     try:
         payload = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": now_syd_iso(),
             "strategy": strategy_name,
             "signals": [
                 {"symbol": s.symbol, "action": s.action,
@@ -72,7 +72,7 @@ def push_trades(decisions: list, executed_count: int) -> None:
     try:
         actionable = [d for d in decisions if d.action != "hold"]
         payload = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": now_syd_iso(),
             "executed": executed_count,
             "decisions": [
                 {"symbol": d.symbol, "action": d.action,

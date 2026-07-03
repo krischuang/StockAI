@@ -22,13 +22,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from enum import Enum
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+from ..core.timeutils import now_syd, now_syd_iso
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +369,7 @@ class RegimeDetector:
             raise ValueError(f"Unknown method: {method}. Choose from {self.METHODS}")
         self.method = method
         self._features_df: pd.DataFrame | None = None
-        self._last_fetch: datetime | None = None
+        self._last_fetch = None
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -380,7 +382,7 @@ class RegimeDetector:
                 regime=RegimeType.UNKNOWN,
                 confidence=0.0,
                 method=self.method,
-                detected_at=datetime.utcnow().isoformat(),
+                detected_at=now_syd_iso(),
                 features={},
                 history=[],
             )
@@ -395,7 +397,7 @@ class RegimeDetector:
             regime=regime,
             confidence=confidence,
             method=self.method,
-            detected_at=datetime.utcnow().isoformat(),
+            detected_at=now_syd_iso(),
             features={
                 k: float(v) for k, v in latest_features.items()
                 if isinstance(v, (int, float, np.floating)) and np.isfinite(float(v))
@@ -457,12 +459,12 @@ class RegimeDetector:
             self._features_df is None
             or force
             or self._last_fetch is None
-            or (datetime.utcnow() - self._last_fetch) > timedelta(hours=4)
+            or (now_syd() - self._last_fetch) > timedelta(hours=4)
         )
         if stale:
             try:
                 self._features_df = fetch_regime_features()
-                self._last_fetch = datetime.utcnow()
+                self._last_fetch = now_syd()
             except Exception as exc:
                 logger.error("Regime feature fetch failed: %s", exc)
 

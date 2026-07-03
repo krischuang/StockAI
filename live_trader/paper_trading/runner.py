@@ -14,11 +14,12 @@ Cycle:
 
 import logging
 from dataclasses import asdict
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import yaml
+
+from quant_platform.core.timeutils import now_syd_iso
 
 from ..data.fetcher import fetch_universe
 from ..risk.manager import RiskManager
@@ -64,7 +65,7 @@ class PaperTradingRunner:
 
         logger.info("=== Paper run: '%s' [%s] at %s ===",
                     self.session.name, self.session.strategy_name,
-                    datetime.utcnow().isoformat())
+                    now_syd_iso())
 
         # 1. Fetch market data
         universe = self.session.universe

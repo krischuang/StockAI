@@ -16,9 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from .definitions import SessionStatus
 from .execution_engine import simulate_buy, simulate_sell
 from .metrics_engine import compute_degradation, compute_session_metrics
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
-    return datetime.utcnow().isoformat()
+    return now_syd_iso()
 
 
 def run_step(session_id: str) -> dict:

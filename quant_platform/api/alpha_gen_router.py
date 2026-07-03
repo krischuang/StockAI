@@ -15,6 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..alpha_engine import (
     AlphaGenerator,
     AlphaEvaluator,
@@ -188,13 +189,12 @@ async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
 
             database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted)
 
-        from datetime import datetime, timezone
         database.update_alpha_job(
             job_id,
             status="completed",
             n_generated=n_generated,
             n_accepted=n_accepted,
-            completed_at=datetime.now(timezone.utc).isoformat(),
+            completed_at=now_syd_iso(),
         )
         logger.info("Alpha gen job %s complete: %d generated, %d accepted", job_id, n_generated, n_accepted)
 

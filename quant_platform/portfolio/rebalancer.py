@@ -30,11 +30,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, date
 from enum import StrEnum
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd_iso, today_syd
 from .allocator import AllocationResult, CapitalAllocator, StrategyProfile
 
 logger = logging.getLogger(__name__)
@@ -278,7 +278,7 @@ class PortfolioRebalancer:
 
         plan = RebalancePlan(
             trigger=trigger,
-            triggered_at=datetime.utcnow().isoformat(),
+            triggered_at=now_syd_iso(),
             current_weights=current_weights,
             target_weights=target_weights,
             adjustments=adjustments,
@@ -295,7 +295,7 @@ class PortfolioRebalancer:
         event_id = self._persist_event(plan, approved_by)
         return {
             "event_id": event_id,
-            "applied_at": datetime.utcnow().isoformat(),
+            "applied_at": now_syd_iso(),
             "adjustments": len(plan.adjustments),
             "total_turnover": plan.total_turnover,
             "approved_by": approved_by,
@@ -304,7 +304,7 @@ class PortfolioRebalancer:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _schedule_trigger(self) -> bool:
-        today = date.today()
+        today = today_syd()
         freq = self.cfg.schedule_frequency
         if freq == "daily":
             return True

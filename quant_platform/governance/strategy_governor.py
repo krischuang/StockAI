@@ -33,13 +33,13 @@ Auto-pause triggers (checked daily)
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
 from enum import StrEnum
 
 import numpy as np
 import pandas as pd
 
 from ..core import database
+from ..core.timeutils import now_syd_iso, today_syd
 
 logger = logging.getLogger(__name__)
 
@@ -152,18 +152,18 @@ class StrategyGovernor:
         updates: dict = {"status": to_status.value}
 
         if to_status == StrategyStatus.PAPER:
-            updates["paper_start_date"] = datetime.utcnow().date().isoformat()
+            updates["paper_start_date"] = today_syd().isoformat()
         elif to_status == StrategyStatus.LIVE:
-            updates["live_start_date"] = datetime.utcnow().date().isoformat()
+            updates["live_start_date"] = today_syd().isoformat()
             updates["paused_at"] = None
             updates["paused_reason"] = None
         elif to_status == StrategyStatus.PAUSED:
-            updates["paused_at"] = datetime.utcnow().isoformat()
+            updates["paused_at"] = now_syd_iso()
             updates["paused_reason"] = reason
         elif to_status == StrategyStatus.APPROVED:
             updates["approval_state"] = "approved"
         elif to_status == StrategyStatus.RETIRED:
-            updates["retired_at"] = datetime.utcnow().isoformat()
+            updates["retired_at"] = now_syd_iso()
 
         database.upsert_lifecycle(strategy_id, **updates)
         database.log_lifecycle_transition(
@@ -249,7 +249,7 @@ class StrategyGovernor:
         drawdown = float(((nav_series - peak) / peak).min())
         if drawdown <= -max_drawdown_limit:
             reason = f"Drawdown {drawdown*100:.1f}% exceeds limit {max_drawdown_limit*100:.0f}%"
-            events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
+            events.append(PauseEvent(reason=reason, triggered_at=now_syd_iso(),
                                      metric_value=drawdown, threshold=-max_drawdown_limit))
             self.pause(strategy_id, reason=reason)
             return events  # short-circuit further checks
@@ -262,7 +262,7 @@ class StrategyGovernor:
             rolling_sharpe = float(pnl_arr.mean() / (pnl_arr.std() + 1e-9) * np.sqrt(252))
             if rolling_sharpe < min_sharpe_limit:
                 reason = f"30-day Sharpe {rolling_sharpe:.2f} < {min_sharpe_limit}"
-                events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
+                events.append(PauseEvent(reason=reason, triggered_at=now_syd_iso(),
                                          metric_value=rolling_sharpe, threshold=min_sharpe_limit))
                 self.pause(strategy_id, reason=reason)
                 return events
@@ -272,7 +272,7 @@ class StrategyGovernor:
         consec = _count_consecutive_losses(pnls)
         if consec >= max_consec:
             reason = f"{consec} consecutive losing trades/days exceeds limit {max_consec}"
-            events.append(PauseEvent(reason=reason, triggered_at=datetime.utcnow().isoformat(),
+            events.append(PauseEvent(reason=reason, triggered_at=now_syd_iso(),
                                      metric_value=float(consec), threshold=float(max_consec)))
             self.pause(strategy_id, reason=reason)
 

@@ -44,6 +44,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..core import database
+from ..core.timeutils import now_syd, now_syd_iso, today_syd, parse_syd
 from ..strategy_discovery.definitions import UNIVERSES, StrategyStatus
 from ..paper_trading.signal_evaluator import evaluate_signals
 from .adapters import ExecutionService, IBKRPaperBrokerAdapter
@@ -76,11 +77,11 @@ _BLOCKED_CANDIDATE_STATUSES = (
 
 
 def _now() -> str:
-    return datetime.utcnow().isoformat()
+    return now_syd_iso()
 
 
 def _today() -> str:
-    return datetime.utcnow().date().isoformat()
+    return today_syd().isoformat()
 
 
 def _idempotency_key(strategy_id: str, trading_date: str, symbol: str, signal: str, signal_version: str) -> str:
@@ -530,7 +531,7 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
     days = 0
     if first_order_at:
         try:
-            days = (datetime.utcnow() - datetime.fromisoformat(first_order_at)).days
+            days = (now_syd() - parse_syd(first_order_at)).days
         except ValueError:
             days = 0
 

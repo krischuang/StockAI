@@ -4,7 +4,9 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+from .timeutils import now_syd, now_syd_iso, today_syd, parse_syd
 from pathlib import Path
 
 from . import cache
@@ -260,7 +262,7 @@ def upsert_strategy(name: str, strategy_type: str, parameters: dict, status: str
     with _connect() as conn:
         conn.execute(
             "INSERT INTO strategies(id,name,type,parameters,created_at,status) VALUES(?,?,?,?,?,?)",
-            (sid, name, strategy_type, json.dumps(parameters), datetime.utcnow().isoformat(), status),
+            (sid, name, strategy_type, json.dumps(parameters), now_syd_iso(), status),
         )
     return sid
 
@@ -288,7 +290,7 @@ def save_backtest(strategy_id: str | None, data_start: str, data_end: str,
                (id,strategy_id,run_at,data_start,data_end,params,metrics,
                 equity_curve,trades,wfo_window,wfo_period_type,is_valid,validation_notes)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (rid, strategy_id, datetime.utcnow().isoformat(), data_start, data_end,
+            (rid, strategy_id, now_syd_iso(), data_start, data_end,
              json.dumps(params), json.dumps(metrics),
              json.dumps(equity_curve), json.dumps(trades),
              wfo_window, wfo_period_type, int(is_valid),
@@ -330,7 +332,7 @@ def save_wfo_result(strategy_id: str, oos_metrics: dict, window_details: list,
             """INSERT INTO wfo_results
                (id,strategy_id,run_at,n_windows,oos_metrics,window_details,sharpe_degradation,passes_validation)
                VALUES(?,?,?,?,?,?,?,?)""",
-            (rid, strategy_id, datetime.utcnow().isoformat(),
+            (rid, strategy_id, now_syd_iso(),
              len(window_details), json.dumps(oos_metrics),
              json.dumps(window_details), sharpe_degradation, int(passes)),
         )
@@ -426,7 +428,7 @@ def save_signal(symbol: str, action: str, strength: float, confidence: float,
             """INSERT INTO signals
                (id,generated_at,symbol,strategy_id,action,strength,confidence,expected_return,reason)
                VALUES(?,?,?,?,?,?,?,?,?)""",
-            (sid, datetime.utcnow().isoformat(), symbol, strategy_id,
+            (sid, now_syd_iso(), symbol, strategy_id,
              action, strength, confidence, expected_return, reason),
         )
     cache.delete_pattern("signals:*")
@@ -443,7 +445,7 @@ def save_trade(symbol: str, side: str, quantity: float, price: float,
             """INSERT INTO trades
                (id,executed_at,symbol,side,quantity,price,commission,slippage,pnl,strategy_id,signal_id,broker)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (tid, datetime.utcnow().isoformat(), symbol, side, quantity, price,
+            (tid, now_syd_iso(), symbol, side, quantity, price,
              commission, slippage, pnl, strategy_id, signal_id, broker),
         )
     cache.delete_pattern("trades:*")
@@ -645,7 +647,7 @@ def _upgrade_schema(conn: sqlite3.Connection) -> None:
 # ── Strategy lifecycle ────────────────────────────────────────────────────────
 
 def upsert_lifecycle(strategy_id: str, **fields) -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         existing = conn.execute(
             "SELECT strategy_id FROM strategy_lifecycle WHERE strategy_id=?", (strategy_id,)
@@ -721,7 +723,7 @@ def log_kill_switch(switch_type: str, action: str, reason: str = "",
             """INSERT INTO kill_switch_log(id,switch_type,strategy_id,action,reason,activated_by,activated_at)
                VALUES(?,?,?,?,?,?,?)""",
             (kid, switch_type, strategy_id, action, reason, activated_by,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
     return kid
 
@@ -746,7 +748,7 @@ def save_loss_limit_event(limit_type: str, limit_pct: float, actual_pct: float,
         conn.execute(
             """INSERT INTO loss_limit_events(id,triggered_at,limit_type,limit_pct,actual_pct,action)
                VALUES(?,?,?,?,?,?)""",
-            (eid, datetime.utcnow().isoformat(), limit_type, limit_pct, actual_pct, action),
+            (eid, now_syd_iso(), limit_type, limit_pct, actual_pct, action),
         )
     return eid
 
@@ -760,8 +762,8 @@ def create_paper_run(strategy_id: str, starting_capital: float) -> str:
             """INSERT INTO paper_trading_runs
                (id,strategy_id,start_date,starting_capital,status,created_at)
                VALUES(?,?,?,?,?,?)""",
-            (rid, strategy_id, datetime.utcnow().date().isoformat(),
-             starting_capital, "running", datetime.utcnow().isoformat()),
+            (rid, strategy_id, today_syd().isoformat(),
+             starting_capital, "running", now_syd_iso()),
         )
     return rid
 
@@ -774,7 +776,7 @@ def complete_paper_run(run_id: str, ending_capital: float, metrics: dict,
                SET end_date=?, ending_capital=?, metrics=?, status='completed',
                    promotion_decision=?, rejection_reason=?
                WHERE id=?""",
-            (datetime.utcnow().date().isoformat(), ending_capital,
+            (today_syd().isoformat(), ending_capital,
              json.dumps(metrics), decision, rejection_reason, run_id),
         )
 
@@ -793,7 +795,7 @@ def save_attribution_report(period_start: str, period_end: str, period_type: str
                VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (rid, period_start, period_end, period_type,
              json.dumps(strategy_attr), json.dumps(sector_attr), json.dumps(asset_attr),
-             total_pnl, total_return_pct, datetime.utcnow().isoformat()),
+             total_pnl, total_return_pct, now_syd_iso()),
         )
     return rid
 
@@ -822,7 +824,7 @@ def save_model_version(model_name: str, version: int, train_start: str, train_en
                (id,model_name,version,train_start,train_end,val_auc,feature_importance,status,created_at)
                VALUES(?,?,?,?,?,?,?,?,?)""",
             (mid, model_name, version, train_start, train_end, val_auc,
-             json.dumps(feature_importance), "active", datetime.utcnow().isoformat()),
+             json.dumps(feature_importance), "active", now_syd_iso()),
         )
     return mid
 
@@ -832,7 +834,7 @@ def update_model_drift(model_id: str, drift_score: float) -> None:
         status = "degraded" if drift_score > 0.25 else "active"
         conn.execute(
             "UPDATE ml_model_versions SET drift_score=?, last_drift_check=?, status=? WHERE id=?",
-            (drift_score, datetime.utcnow().isoformat(), status, model_id),
+            (drift_score, now_syd_iso(), status, model_id),
         )
 
 
@@ -859,7 +861,7 @@ def save_alpha_report(strategy_id: str, p_value: float, sharpe_ci: tuple,
                 information_ratio,rolling_sharpe_trend,regime_bull_sharpe,regime_bear_sharpe,
                 cusum_alert,recommendation,report_json)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (rid, strategy_id, datetime.utcnow().isoformat(),
+            (rid, strategy_id, now_syd_iso(),
              p_value, sharpe_ci[0], sharpe_ci[1],
              ir, rolling_trend, regime_bull, regime_bear,
              int(cusum_alert), recommendation, json.dumps(full_report)),
@@ -880,7 +882,7 @@ def create_paper_session(name: str, strategy_name: str, universe: list[str],
                 commission_rate, status, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
             (sid, name, strategy_name, json.dumps(universe), starting_capital,
-             currency, commission_rate, datetime.utcnow().isoformat()),
+             currency, commission_rate, now_syd_iso()),
         )
     return sid
 
@@ -911,7 +913,7 @@ def close_paper_session(session_id: str) -> None:
     with _connect() as conn:
         conn.execute(
             "UPDATE paper_sessions SET status='closed', closed_at=? WHERE id=?",
-            (datetime.utcnow().isoformat(), session_id),
+            (now_syd_iso(), session_id),
         )
 
 
@@ -951,7 +953,7 @@ def log_paper_trade(session_id: str, symbol: str, action: str, shares: float,
                 reason, executed_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (tid, session_id, symbol, action, shares, price, commission, pnl,
-             reason, datetime.utcnow().isoformat()),
+             reason, now_syd_iso()),
         )
     return tid
 
@@ -977,7 +979,7 @@ def log_lifecycle_transition(strategy_id: str, from_status: str, to_status: str,
                (id, strategy_id, from_status, to_status, reason, transitioned_by, transitioned_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (tid, strategy_id, from_status, to_status, reason, by,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
 
 
@@ -1042,7 +1044,7 @@ def create_scanner_run(universe_name: str, top_n: int,
                (id, universe_name, top_n, num_symbols_scanned, run_at)
                VALUES (?, ?, ?, ?, ?)""",
             (rid, universe_name, top_n, num_symbols_scanned,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
     return rid
 
@@ -1086,7 +1088,7 @@ def create_alpha_job(universe: str, n_alphas: int, params: dict) -> str:
             """INSERT INTO alpha_gen_jobs
                (id, status, universe, n_alphas, started_at, params)
                VALUES (?, 'running', ?, ?, ?, ?)""",
-            (jid, universe, n_alphas, datetime.utcnow().isoformat(), json.dumps(params)),
+            (jid, universe, n_alphas, now_syd_iso(), json.dumps(params)),
         )
     return jid
 
@@ -1120,7 +1122,7 @@ def save_alpha_candidate(job_id: str | None, formula_str: str, complexity: int, 
                     warnings, error, generated_at, status)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (aid, job_id, formula_str, complexity, depth, universe, quality_score,
-                 json.dumps(warnings or []), error, datetime.utcnow().isoformat(),
+                 json.dumps(warnings or []), error, now_syd_iso(),
                  "backtested" if quality_score is not None else "generated"),
             )
         except Exception:
@@ -1164,7 +1166,7 @@ def save_alpha_backtest(alpha_id: str, result_dict: dict) -> None:
         )
         conn.execute(
             "UPDATE alpha_candidates SET status='backtested', backtested_at=? WHERE id=?",
-            (datetime.utcnow().isoformat(), alpha_id),
+            (now_syd_iso(), alpha_id),
         )
 
 
@@ -1315,7 +1317,7 @@ def save_discovery_job(job_id: str, status: str, universe: list, n_target: int) 
                (id, status, universe, n_target, started_at)
                VALUES (?, ?, ?, ?, ?)""",
             (job_id, status, json.dumps(universe), n_target,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
 
 
@@ -1355,7 +1357,7 @@ def insert_alpha_candidate(
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (alpha_id, job_id, formula_str, complexity, depth, universe,
                  status, quality_score, json.dumps(warnings),
-                 error or None, datetime.utcnow().isoformat()),
+                 error or None, now_syd_iso()),
             )
         except Exception:
             pass  # duplicate formula — ignore
@@ -1394,7 +1396,7 @@ def save_alpha_backtest_result(
         conn.execute(
             "UPDATE alpha_candidates SET status=?, quality_score=?, backtested_at=? WHERE id=?",
             (status if (status := "accepted") else "backtested",
-             metrics.get("sharpe_ratio", 0), datetime.utcnow().isoformat(), alpha_id),
+             metrics.get("sharpe_ratio", 0), now_syd_iso(), alpha_id),
         )
 
 
@@ -1446,7 +1448,7 @@ def save_regime_snapshot(regime: str, confidence: float,
             """INSERT INTO regime_snapshots
                (id, detected_at, regime, confidence, method, features, history)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (rid, datetime.utcnow().isoformat(), regime, confidence, method,
+            (rid, now_syd_iso(), regime, confidence, method,
              json.dumps(features), json.dumps(history)),
         )
     return rid
@@ -1503,7 +1505,7 @@ def save_regime_wfo_result(alpha_id: str, result: dict) -> str:
                 robustness_score, passed, rejection_reasons, per_regime,
                 regime_type_summary)
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (rid, alpha_id, datetime.utcnow().isoformat(),
+            (rid, alpha_id, now_syd_iso(),
              result.get("stability_score", 0),
              result.get("regime_consistency_score", 0),
              result.get("robustness_score", 0),
@@ -1693,7 +1695,7 @@ def create_shadow_session(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (session_id, strategy_id, strategy_name, json.dumps(universe),
              starting_capital, commission_rate, slippage_pct,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
 
 
@@ -1725,7 +1727,7 @@ def close_shadow_session(session_id: str, metrics: dict, reason: str = "manual")
             """UPDATE shadow_sessions
                SET status = 'closed', closed_at = ?, close_reason = ?, metrics = ?
                WHERE session_id = ?""",
-            (datetime.utcnow().isoformat(), reason, json.dumps(metrics), session_id),
+            (now_syd_iso(), reason, json.dumps(metrics), session_id),
         )
 
 
@@ -1790,7 +1792,7 @@ def get_shadow_fills(session_id: str) -> list[dict]:
 # Shadow positions ---
 
 def upsert_shadow_positions(session_id: str, rows: list[dict]) -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         for row in rows:
             conn.execute(
@@ -1855,7 +1857,7 @@ def save_safety_violation(violation: dict) -> None:
              violation["price"], violation.get("order_value", 0),
              violation.get("strategy_id", ""), violation.get("mode", "live"),
              json.dumps(violation.get("violations", [])),
-             violation.get("rejected_at", datetime.utcnow().isoformat())),
+             violation.get("rejected_at", now_syd_iso())),
         )
 
 
@@ -1878,7 +1880,7 @@ def get_safety_violations(symbol: str | None = None, limit: int = 100) -> list[d
 # Kill switch ---
 
 def set_kill_switch(enabled: bool, reason: str = "", changed_by: str = "system") -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO kill_switch_state (id, enabled, reason, changed_by, changed_at)
@@ -1911,7 +1913,7 @@ def save_readiness_stage(strategy_id: str, stage: str, status: str,
                VALUES (?, ?, ?, ?, ?, ?)""",
             (strategy_id, stage, status, score,
              json.dumps(details) if details else None,
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
 
 
@@ -1934,7 +1936,7 @@ def save_readiness_report(report_id: str, strategy_id: str, overall_status: str,
                (id, strategy_id, generated_at, overall_status, overall_score,
                 stage_results, recommendations, approved_for_live)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (report_id, strategy_id, datetime.utcnow().isoformat(),
+            (report_id, strategy_id, now_syd_iso(),
              overall_status, overall_score,
              json.dumps(stage_results), json.dumps(recommendations),
              1 if approved else 0),
@@ -2106,7 +2108,7 @@ def save_strategy_allocation(method: str, total_capital: float,
                (created_at, method, total_capital, weights, capital,
                 portfolio_sharpe, portfolio_return, portfolio_vol)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (datetime.utcnow().isoformat(), method, total_capital,
+            (now_syd_iso(), method, total_capital,
              json.dumps(weights), json.dumps(capital_alloc),
              portfolio_sharpe, portfolio_return, portfolio_vol),
         )
@@ -2134,7 +2136,7 @@ def get_strategy_allocation_history(limit: int = 30) -> list[dict]:
 def save_rebalance_event(plan_dict: dict, approved_by: str = "system") -> str:
     import uuid as _uuid
     event_id = str(_uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO rebalance_events
@@ -2221,7 +2223,7 @@ def save_governance_event(event: dict) -> None:
             """INSERT INTO governance_events (event_type, payload, occurred_at)
                VALUES (?, ?, ?)""",
             (event.get("event_type", ""), json.dumps(event),
-             event.get("occurred_at", datetime.utcnow().isoformat())),
+             event.get("occurred_at", now_syd_iso())),
         )
 
 
@@ -2235,7 +2237,7 @@ def save_fund_snapshot(snapshot: dict) -> None:
                 cumulative_return, portfolio_vol, portfolio_sharpe,
                 max_drawdown, n_strategies, n_active, governance_mode, metadata)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (snapshot.get("snapshot_date", datetime.utcnow().date().isoformat()),
+            (snapshot.get("snapshot_date", today_syd().isoformat()),
              snapshot.get("total_capital", 0),
              snapshot.get("nav", 0),
              snapshot.get("daily_pnl", 0),
@@ -2345,7 +2347,7 @@ def save_implementation_proposal(proposal: dict) -> None:
 # Strategy lifecycle ---
 
 def upsert_lifecycle(strategy_id: str, status: str, **kwargs) -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         existing = conn.execute(
             "SELECT strategy_id FROM strategy_lifecycles WHERE strategy_id=?",
@@ -2399,7 +2401,7 @@ def log_lifecycle_transition(strategy_id: str, from_status: str,
                (strategy_id, from_status, to_status, reason, triggered_by, occurred_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (strategy_id, from_status, to_status, reason,
-             triggered_by, datetime.utcnow().isoformat()),
+             triggered_by, now_syd_iso()),
         )
 
 
@@ -2497,7 +2499,7 @@ def save_execution_audit(record: dict) -> str:
              record.get("rejection_reason", ""),
              1 if record.get("submitted_to_broker") else 0,
              record.get("broker_order_id", ""),
-             datetime.utcnow().isoformat()),
+             now_syd_iso()),
         )
     return rid
 
@@ -2524,7 +2526,7 @@ def get_execution_audit(
 # ── Alpha tracking state ──────────────────────────────────────────────────────
 
 def upsert_alpha_tracking_state(strategy_id: str, **fields) -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         existing = conn.execute(
             "SELECT strategy_id FROM alpha_tracking_state WHERE strategy_id=?",
@@ -2590,7 +2592,7 @@ def save_alpha_tracking_alert(
                 message, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (aid, strategy_id, alert_type, drift_score, old_status, new_status,
-             message, datetime.utcnow().isoformat()),
+             message, now_syd_iso()),
         )
     return aid
 
@@ -2617,7 +2619,7 @@ def get_alpha_tracking_alerts(
 def count_recent_safety_violations(hours: int = 24) -> int:
     """Count safety violations logged in the last N hours."""
     from datetime import timedelta
-    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    cutoff = (now_syd() - timedelta(hours=hours)).isoformat()
     with _connect() as conn:
         row = conn.execute(
             "SELECT COUNT(*) as n FROM safety_violations WHERE rejected_at >= ?",
@@ -2729,7 +2731,7 @@ def save_execution_audit(record: dict) -> str:
              record.get("rejection_reason", ""),
              1 if record.get("submitted_to_broker") else 0,
              record.get("broker_order_id", ""),
-             datetime.utcnow().isoformat(),
+             now_syd_iso(),
              record.get("price_estimate", 0.0),
              record.get("limit_price"),
              record.get("stop_price"),
@@ -2778,7 +2780,7 @@ def save_paper_runner_heartbeat(
                (id, runner_id, status, last_error, positions, pnl_snapshot, signals, timestamp)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (hb_id, runner_id, status, last_error, positions, pnl_snapshot,
-             signals, datetime.utcnow().isoformat()),
+             signals, now_syd_iso()),
         )
     return hb_id
 
@@ -2849,7 +2851,7 @@ def save_reconciliation_warning(
                 ibkr_value, details, resolved, created_at, strategy_id)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
             (wid, run_id, warning_type, severity, symbol, system_value,
-             ibkr_value, details, datetime.utcnow().isoformat(), strategy_id),
+             ibkr_value, details, now_syd_iso(), strategy_id),
         )
     return wid
 
@@ -2992,7 +2994,7 @@ def create_sd_run(run_id: str, config: str = "") -> None:
     with _connect() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO sd_runs(id, status, started_at, config) VALUES(?,?,?,?)",
-            (run_id, "pending", datetime.utcnow().isoformat(), config),
+            (run_id, "pending", now_syd_iso(), config),
         )
 
 
@@ -3068,7 +3070,7 @@ def cleanup_dry_run_candidates(older_than_days: int = 30) -> int:
     Never deletes dry_run=0 candidates.
     Returns number of candidates deleted.
     """
-    cutoff = (datetime.utcnow() - timedelta(days=older_than_days)).isoformat()
+    cutoff = (now_syd() - timedelta(days=older_than_days)).isoformat()
     with _connect() as conn:
         # Find eligible candidates
         rows = conn.execute(
@@ -3330,7 +3332,7 @@ def _upgrade_schema_pt_v1(conn: sqlite3.Connection) -> None:
 
 def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: str = "USD") -> dict:
     acct_id = str(__import__("uuid").uuid4())
-    now     = datetime.utcnow().isoformat()
+    now     = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             "INSERT INTO paper_trading_accounts(id,name,starting_cash,current_cash,current_equity,currency,status,created_at)"
@@ -3350,7 +3352,7 @@ def create_paper_session(
     account_id:            str | None = None,
 ) -> dict:
     sess_id = str(__import__("uuid").uuid4())
-    now     = datetime.utcnow().isoformat()
+    now     = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO paper_trading_sessions
@@ -3666,7 +3668,7 @@ def _upgrade_schema_autonomous_os(conn: sqlite3.Connection) -> None:
 
 def create_autonomous_job(config: str = "{}") -> str:
     job_id = str(uuid.uuid4())
-    now    = datetime.utcnow().isoformat()
+    now    = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             "INSERT INTO autonomous_jobs(id, status, started_at, config) VALUES(?,?,?,?)",
@@ -3729,7 +3731,7 @@ def get_autonomous_job_steps(job_id: str) -> list[dict]:
 
 def save_autonomous_report(data: dict) -> str:
     report_id = str(uuid.uuid4())
-    now       = datetime.utcnow().isoformat()
+    now       = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO autonomous_daily_reports
@@ -3787,7 +3789,7 @@ def get_autonomous_report(report_id: str) -> dict | None:
 
 def save_autonomous_recommendation(data: dict) -> str:
     rec_id = str(uuid.uuid4())
-    now    = datetime.utcnow().isoformat()
+    now    = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO autonomous_recommendations
@@ -3871,9 +3873,9 @@ def _upgrade_schema_autonomous_os_v2(conn: sqlite3.Connection) -> None:
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS autonomous_schedule_config (
             id                    TEXT PRIMARY KEY DEFAULT 'default',
-            enabled               INTEGER NOT NULL DEFAULT 0,
+            enabled               INTEGER NOT NULL DEFAULT 1,
             schedule_time         TEXT NOT NULL DEFAULT '06:00',
-            timezone              TEXT NOT NULL DEFAULT 'UTC',
+            timezone              TEXT NOT NULL DEFAULT 'Australia/Sydney',
             max_runtime_minutes   INTEGER NOT NULL DEFAULT 120,
             allow_weekends        INTEGER NOT NULL DEFAULT 0,
             dry_run_default       INTEGER NOT NULL DEFAULT 0,
@@ -3918,10 +3920,13 @@ def _upgrade_schema_autonomous_os_v2(conn: sqlite3.Connection) -> None:
             updated_at  TEXT NOT NULL,
             updated_by  TEXT NOT NULL DEFAULT 'system'
         );
-
-        INSERT OR IGNORE INTO autonomous_current_thresholds(id, thresholds, updated_at, updated_by)
-            VALUES('default', '{}', datetime('now'), 'system');
     """)
+
+    conn.execute(
+        "INSERT OR IGNORE INTO autonomous_current_thresholds(id, thresholds, updated_at, updated_by) "
+        "VALUES('default', '{}', ?, 'system')",
+        (now_syd_iso(),),
+    )
 
 
 def _upgrade_schema_hygiene_v1(conn: sqlite3.Connection) -> None:
@@ -4043,7 +4048,7 @@ def save_ibkr_paper_decision(data: dict) -> str:
                 data.get("estimated_price", 0),
                 json.dumps(data.get("risk_result", {})),
                 data.get("status", "generated"), data.get("reason", ""),
-                data["idempotency_key"], datetime.utcnow().isoformat(),
+                data["idempotency_key"], now_syd_iso(),
             ),
         )
         row = conn.execute(
@@ -4115,7 +4120,7 @@ def save_ibkr_paper_order(data: dict) -> str | None:
                 oid, data["decision_id"], data["strategy_id"], data["trading_date"],
                 data["symbol"], data.get("signal_version", "1"),
                 data.get("broker_order_id", ""), data["local_order_id"],
-                data.get("status", "submitted"), datetime.utcnow().isoformat(),
+                data.get("status", "submitted"), now_syd_iso(),
                 json.dumps(data.get("raw_response", {})),
             ),
         )
@@ -4168,7 +4173,7 @@ def save_ibkr_account_snapshot(data: dict) -> str:
                (id, snapshot_at, account_id, equity, cash, positions, open_orders_count, raw)
                VALUES (?,?,?,?,?,?,?,?)""",
             (
-                sid, datetime.utcnow().isoformat(), data.get("account_id", ""),
+                sid, now_syd_iso(), data.get("account_id", ""),
                 data.get("equity", 0), data.get("cash", 0),
                 json.dumps(data.get("positions", [])),
                 data.get("open_orders_count", 0),
@@ -4205,7 +4210,7 @@ def get_ibkr_paper_strategy_state(strategy_id: str) -> dict | None:
 
 
 def upsert_ibkr_paper_strategy_state(strategy_id: str, **fields) -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         existing = conn.execute(
             "SELECT strategy_id FROM ibkr_paper_strategy_state WHERE strategy_id=?", (strategy_id,)
@@ -4285,7 +4290,7 @@ def save_profitability_validation(data: dict) -> str:
                 1 if data.get("passed") else 0, json.dumps(data.get("fail_reasons", [])),
                 json.dumps(data.get("gross_metrics", {})), json.dumps(data.get("after_cost_metrics", {})),
                 json.dumps(data.get("walk_forward_metrics", {})), json.dumps(data.get("overfitting_metrics", {})),
-                datetime.utcnow().isoformat(),
+                now_syd_iso(),
             ),
         )
         row = conn.execute(
@@ -4451,7 +4456,7 @@ def save_portfolio_allocation(data: dict) -> str:
                 1 if data.get("hard_zero") else 0, data.get("hard_zero_reason", ""),
                 json.dumps(data.get("allocation_reason", [])),
                 json.dumps(data.get("allocation_risk_flags", [])),
-                data.get("job_id", ""), datetime.utcnow().isoformat(),
+                data.get("job_id", ""), now_syd_iso(),
             ),
         )
         row = conn.execute(
@@ -4510,7 +4515,7 @@ def update_portfolio_risk_config(**fields) -> None:
         set_clause = ", ".join(f"{k}=?" for k in fields)
         conn.execute(
             f"UPDATE portfolio_risk_config SET {set_clause}, updated_at=? WHERE id='default'",
-            values + [datetime.utcnow().isoformat()],
+            values + [now_syd_iso()],
         )
 
 
@@ -4529,7 +4534,7 @@ def save_portfolio_risk_rejection(data: dict) -> str:
                 data.get("symbol", ""), data.get("decision_id"), data["stage"],
                 data["limit_type"], data.get("requested_notional", 0),
                 data.get("limit_value", 0), data.get("reason", ""),
-                datetime.utcnow().isoformat(),
+                now_syd_iso(),
             ),
         )
     return rid
@@ -4579,7 +4584,7 @@ def save_portfolio_ledger_entry(data: dict) -> str | None:
                     data.get("symbol", ""), data.get("order_id"),
                     data.get("quantity", 0), data.get("price", 0), data.get("amount", 0),
                     data["dedupe_key"], json.dumps(data.get("metadata", {})),
-                    datetime.utcnow().isoformat(),
+                    now_syd_iso(),
                 ),
             )
             row = conn.execute(
@@ -4602,7 +4607,7 @@ def save_portfolio_ledger_entry(data: dict) -> str | None:
                     data.get("symbol", ""), data.get("order_id"),
                     data.get("quantity", 0), data.get("price", 0), data.get("amount", 0),
                     data["dedupe_key"], json.dumps(data.get("metadata", {})),
-                    datetime.utcnow().isoformat(),
+                    now_syd_iso(),
                 ),
             )
             return lid
@@ -4646,7 +4651,7 @@ def get_ledger_processed_order_ids() -> set[str]:
 def save_portfolio_equity_snapshot(data: dict) -> str:
     """Idempotent by trading_date: safe to recompute/overwrite same-day."""
     sid = data.get("id") or str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO portfolio_equity_snapshots
@@ -4720,7 +4725,7 @@ def update_schedule_config(**fields) -> None:
 
 def save_candidate_event(data: dict) -> str:
     event_id = str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO autonomous_candidate_events
@@ -4755,7 +4760,7 @@ def get_candidate_events(candidate_id: str, limit: int = 50) -> list[dict]:
 
 def event_exists_today(candidate_id: str, event_type: str) -> bool:
     """True if a candidate event of this type was already recorded today (UTC)."""
-    today = datetime.utcnow().date().isoformat()
+    today = today_syd().isoformat()
     with _connect() as conn:
         row = conn.execute(
             "SELECT id FROM autonomous_candidate_events "
@@ -4781,7 +4786,7 @@ def recommendation_exists_today(candidate_id: str | None, recommendation_type: s
     Unlike recommendation_exists(), this is NOT scoped to a single job_id — it guards
     against duplicate recommendations across repeated same-day pipeline runs.
     """
-    today = datetime.utcnow().date().isoformat()
+    today = today_syd().isoformat()
     with _connect() as conn:
         conditions = ["recommendation_type=?", "created_at LIKE ?"]
         params: list = [recommendation_type, f"{today}%"]
@@ -4800,7 +4805,7 @@ def get_strategy_candidates_created_today(
     exclude_run_id: str | None = None, exclude_dry_run: bool = True
 ) -> list[dict]:
     """All strategy_candidates created today (any run), for same-day duplicate-signature checks."""
-    today = datetime.utcnow().date().isoformat()
+    today = today_syd().isoformat()
     conditions = ["created_at LIKE ?"]
     params: list = [f"{today}%"]
     if exclude_run_id:
@@ -4853,7 +4858,7 @@ def get_current_thresholds() -> dict:
 
 
 def save_current_thresholds(thresholds: dict, changed_by: str = "system") -> None:
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             "UPDATE autonomous_current_thresholds SET thresholds=?, updated_at=?, updated_by=? WHERE id='default'",
@@ -4868,7 +4873,7 @@ def save_threshold_history(
     reason: str = "",
 ) -> str:
     history_id = str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = now_syd_iso()
     with _connect() as conn:
         conn.execute(
             """INSERT INTO autonomous_threshold_history
@@ -4926,7 +4931,7 @@ def touch_job_heartbeat(job_id: str) -> None:
     with _connect() as conn:
         conn.execute(
             "UPDATE autonomous_jobs SET heartbeat_at=? WHERE id=?",
-            (datetime.utcnow().isoformat(), job_id),
+            (now_syd_iso(), job_id),
         )
 
 
@@ -4935,7 +4940,7 @@ def recover_stale_jobs(max_minutes: int = 240) -> int:
     Find jobs stuck in RUNNING with no heartbeat for >max_minutes.
     Mark them STALE_FAILED. Returns the number recovered.
     """
-    cutoff = datetime.utcnow()
+    cutoff = now_syd()
     from datetime import timedelta
     threshold_dt = (cutoff - timedelta(minutes=max_minutes)).isoformat()
 
@@ -4958,5 +4963,5 @@ def database_update_stale(job_id: str) -> None:
         conn.execute(
             "UPDATE autonomous_jobs SET status='stale_failed', "
             "completed_at=?, error='Stale: no heartbeat within allowed window' WHERE id=?",
-            (datetime.utcnow().isoformat(), job_id),
+            (now_syd_iso(), job_id),
         )
