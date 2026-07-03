@@ -22,10 +22,26 @@ Pipeline steps
   14. ibkr_paper_sync              — refresh orders/positions/account state from the IBKR gateway
   15. ibkr_reconciliation          — compare internal expected vs IBKR actual state
   16. ibkr_paper_performance_gate  — promote/pause based on verified IBKR paper performance
-  17. live_readiness_evaluation  — run the 14-stage LiveReadinessPipeline per shadow strategy
-  18. lifecycle_transition       — apply AutonomousLifecycleManager transitions
-  19. decay_check                — flag degrading paper sessions
-  20. report_generation          — persist daily report + recommendations
+  17. profitability_validation   — after-cost + walk-forward + overfitting gate (Phase 4.9)
+  18. live_readiness_evaluation  — run the 14-stage LiveReadinessPipeline per shadow strategy
+  19. lifecycle_transition       — apply AutonomousLifecycleManager transitions
+  20. decay_check                — flag degrading paper sessions
+  21. report_generation          — persist daily report + recommendations
+
+Profitability validation (Phase 4.9)
+──────────────────────────────────────
+Runs right before live_readiness_evaluation and answers a stricter question
+than any earlier gate: after realistic commissions/spread/slippage, across
+multiple rolling backtest windows (not one lucky OOS split), and after
+discounting for overfitting/data-mining risk, does this strategy still have
+a positive edge? See analytics/after_cost_performance.py,
+validation/walk_forward.py, and validation/overfitting.py for the three
+sub-engines this step combines. A strategy that fails is never blocked
+silently — PROFITABILITY_VALIDATION_FAILED is recorded with reasons, and
+live_readiness_evaluation additionally refuses any strategy without a
+*passing* profitability_validations row (see the guard clause there), so a
+strategy can never reach LIVE_READY on the strength of paper/shadow/IBKR
+paper evidence alone. This step never places or influences real orders.
 
 Steps 7-16 never place real orders and never instantiate IBKRLiveBrokerAdapter —
 steps 11-16 place *simulated-fill* orders in the IBKR **paper** account only
@@ -94,10 +110,11 @@ from typing import Any
 
 import numpy as np
 
+from ..analytics.after_cost_performance import compute_after_cost_performance
 from ..core import database
 from ..execution import ibkr_paper_pipeline
 from ..execution.adapters import ExecutionService, IBKRPaperBrokerAdapter, ShadowBrokerAdapter
-from ..execution.costs import TransactionCostEngine
+from ..execution.costs import CostConfig, TransactionCostEngine
 from ..execution.modes import TradingMode
 from ..execution.readiness import LiveReadinessPipeline, LiveReadinessStage
 from ..execution.safety import SafetyConfig
@@ -105,8 +122,12 @@ from ..governance.lifecycle_manager import AutonomousLifecycleManager, StrategyL
 from ..paper_trading.session_runner import run_step
 from ..shadow.session import ShadowSessionManager
 from ..shadow.session_runner import run_shadow_step
-from ..strategy_discovery.definitions import UNIVERSES, StrategyStatus
+from ..strategy_discovery.definitions import (
+    FactorType, RiskRules, StrategyDefinition, StrategyRules, UNIVERSES, StrategyStatus,
+)
 from ..strategy_discovery.pipeline import StrategyDiscoveryPipeline
+from ..validation.overfitting import evaluate_overfitting_risk
+from ..validation.walk_forward import WalkForwardConfig, WalkForwardResult, run_walk_forward
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +148,7 @@ PIPELINE_STEPS = [
     "ibkr_paper_sync",
     "ibkr_reconciliation",
     "ibkr_paper_performance_gate",
+    "profitability_validation",
     "live_readiness_evaluation",
     "lifecycle_transition",
     "decay_check",
@@ -188,6 +210,19 @@ DEFAULT_SHADOW_DECAY_THRESHOLDS: dict = {
     "max_shadow_drawdown":      0.20,  # matches ReadinessThresholds.max_observed_drawdown_pct
     "max_stale_days":           3,     # no new PnL snapshot in N days => stale
     "max_consecutive_errors":   3,     # repeated shadow_trading_step failures
+}
+
+# Profitability validation gate (Phase 4.9, step 17) — after-cost + walk-forward
+# + overfitting must all clear before a strategy may reach live_readiness_evaluation.
+DEFAULT_PROFITABILITY_THRESHOLDS: dict = {
+    "min_net_return_after_costs": 0.0,
+    "min_edge_after_cost_bps":    0.0,
+    "min_after_cost_sharpe":      0.5,
+    "max_after_cost_drawdown":    0.20,
+    "min_walk_forward_pass_rate": 0.60,
+    "min_valid_windows":          4,
+    "min_ibkr_fill_rate":         0.90,   # only enforced when source_data_type == IBKR_PAPER
+    "max_rejected_order_rate":    0.05,   # only enforced when a rejection rate was observed
 }
 
 DEFAULT_N_STRATEGIES = 100   # strategies to generate per run (override lower in tests for speed)
@@ -434,6 +469,8 @@ class PipelineOrchestrator:
         max_runtime_minutes: int         = 120,
         paper_gate_thresholds: dict | None = None,
         shadow_decay_thresholds: dict | None = None,
+        profitability_thresholds: dict | None = None,
+        walk_forward_config: WalkForwardConfig | dict | None = None,
     ) -> None:
         self.thresholds          = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
         self.n_strategies        = n_strategies
@@ -445,6 +482,16 @@ class PipelineOrchestrator:
         self.shadow_decay_thresholds = {
             **DEFAULT_SHADOW_DECAY_THRESHOLDS, **(shadow_decay_thresholds or {})
         }
+        self.profitability_thresholds = {
+            **DEFAULT_PROFITABILITY_THRESHOLDS, **(profitability_thresholds or {})
+        }
+        if isinstance(walk_forward_config, WalkForwardConfig):
+            self.walk_forward_config = walk_forward_config
+        else:
+            valid = {f for f in WalkForwardConfig.__dataclass_fields__}
+            self.walk_forward_config = WalkForwardConfig(
+                **{k: v for k, v in (walk_forward_config or {}).items() if k in valid}
+            )
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -722,6 +769,10 @@ class PipelineOrchestrator:
         if step == "ibkr_paper_performance_gate":
             return await asyncio.to_thread(
                 self._step_ibkr_paper_performance_gate, job_id, context
+            )
+        if step == "profitability_validation":
+            return await asyncio.to_thread(
+                self._step_profitability_validation, job_id, context
             )
         if step == "live_readiness_evaluation":
             return await asyncio.to_thread(
@@ -1822,7 +1873,217 @@ class PipelineOrchestrator:
             "passed_ids": passed_ids, "failed_ids": failed_ids, "dry_run": dry_run,
         }
 
-    # ── Step 17: Live Readiness Evaluation ─────────────────────────────────────
+    # ── Step 17: Profitability Validation (Phase 4.9) ───────────────────────────
+
+    @staticmethod
+    def _strategy_definition_from_candidate(candidate: dict) -> StrategyDefinition | None:
+        """Reconstruct a StrategyDefinition from a stored strategy_candidates row for walk-forward re-simulation."""
+        rules_dict = _parse_json(candidate.get("rules")) or {}
+        factors_raw = _parse_json(candidate.get("factors")) or []
+        try:
+            factors = [FactorType(f) for f in factors_raw]
+        except ValueError:
+            factors = []
+        risk_dict = rules_dict.get("risk") or {}
+        try:
+            risk = RiskRules(**{k: v for k, v in risk_dict.items() if k in RiskRules.__dataclass_fields__})
+            return StrategyDefinition(
+                id=candidate["id"], name=candidate.get("name", ""), universe=candidate.get("universe", ""),
+                factors=factors, template=candidate.get("template", ""),
+                params=_parse_json(candidate.get("params")) or {},
+                rules=StrategyRules(entry=rules_dict.get("entry", []), exit=rules_dict.get("exit", []), risk=risk),
+            )
+        except Exception:
+            logger.exception("[profitability_validation] could not reconstruct StrategyDefinition for %s", candidate.get("id"))
+            return None
+
+    def _run_walk_forward_for_candidate(self, strategy_id: str, candidate: dict) -> WalkForwardResult:
+        """
+        Re-simulates the strategy across rolling windows using real historical
+        price data (soft-fails to insufficient_data on any download/signal
+        error — never crashes the pipeline step, mirroring _step_scanner).
+        """
+        from ..strategy_discovery.backtest_runner import _PRICE_CACHE, download_universe_data
+
+        strategy_def = self._strategy_definition_from_candidate(candidate)
+        if strategy_def is None:
+            return WalkForwardResult(strategy_id=strategy_id, insufficient_data=True,
+                                      notes=["Could not reconstruct strategy definition from candidate record"])
+
+        symbols = UNIVERSES.get(candidate.get("universe", ""), [])
+        if not symbols:
+            return WalkForwardResult(strategy_id=strategy_id, insufficient_data=True, notes=["Unknown universe"])
+
+        try:
+            download_universe_data(symbols)
+        except Exception as exc:
+            logger.warning("[profitability_validation] price download failed for %s: %s", strategy_id, exc)
+
+        ohlcv_by_symbol = {s: _PRICE_CACHE[s] for s in symbols if _PRICE_CACHE.get(s) is not None}
+
+        try:
+            return run_walk_forward(strategy_id, strategy_def, ohlcv_by_symbol, config=self.walk_forward_config)
+        except Exception as exc:
+            logger.exception("[profitability_validation] walk-forward simulation failed for %s", strategy_id)
+            return WalkForwardResult(strategy_id=strategy_id, insufficient_data=True,
+                                      notes=[f"walk-forward error: {exc}"])
+
+    def _step_profitability_validation(self, job_id: str, context: dict) -> dict:
+        """
+        Combines after-cost performance, rolling walk-forward validation, and
+        overfitting risk into one pass/fail gate, evaluated for every strategy
+        currently in SHADOW lifecycle (skipping ones already flagged degraded/
+        watchlisted/paused/retired by an earlier stage — nothing new to learn
+        there). Idempotent by (strategy_id, trading_date): a same-day rerun
+        UPDATEs the existing profitability_validations row rather than
+        duplicating it (see database.save_profitability_validation), while
+        the PROFITABILITY_VALIDATION_PASSED/FAILED candidate events and any
+        lifecycle transition are still deduplicated per day like every other
+        stage.
+
+        Never places or evaluates real orders; never touches
+        IBKRLiveBrokerAdapter.
+        """
+        dry_run = context.get("__dry_run__", False)
+        t = self.profitability_thresholds
+        trading_date = date.today().isoformat()
+
+        shadow_sessions = database.list_shadow_sessions(status="active")
+        by_strategy = {s["strategy_id"]: s for s in shadow_sessions}
+
+        checked = 0
+        passed_n = 0
+        failed_n = 0
+        skipped_insufficient = 0
+        high_overfitting = 0
+
+        for strategy_id in by_strategy:
+            candidate = database.get_strategy_candidate(strategy_id)
+            if not candidate:
+                continue
+
+            lc = database.get_lifecycle(strategy_id)
+            lifecycle_state = (lc or {}).get("status")
+            if lifecycle_state in (
+                StrategyLifecycleState.DEGRADED.value, StrategyLifecycleState.WATCHLIST.value,
+                StrategyLifecycleState.PAUSED.value, StrategyLifecycleState.RETIRED.value,
+            ):
+                continue
+
+            checked += 1
+            ac_result = compute_after_cost_performance(strategy_id)
+
+            if ac_result.insufficient_data:
+                skipped_insufficient += 1
+                if not dry_run:
+                    database.save_profitability_validation({
+                        "strategy_id": strategy_id, "trading_date": trading_date,
+                        "source_data_type": ac_result.source_data_type,
+                        "passed": False,
+                        "fail_reasons": ["insufficient_data"] + list(ac_result.notes),
+                        "gross_metrics": {"gross_return": ac_result.gross_return, "gross_pnl": ac_result.gross_pnl},
+                        "after_cost_metrics": ac_result.to_dict(),
+                        "walk_forward_metrics": {}, "overfitting_metrics": {},
+                    })
+                continue
+
+            wf_result = self._run_walk_forward_for_candidate(strategy_id, candidate)
+
+            population = database.get_strategy_candidates(
+                template=candidate.get("template"), limit=500, exclude_dry_run=True,
+            )
+            of_result = evaluate_overfitting_risk(candidate, population)
+            if of_result.overfitting_risk_level in ("HIGH", "EXTREME"):
+                high_overfitting += 1
+
+            reasons: list[str] = []
+            if ac_result.net_return_after_costs <= t["min_net_return_after_costs"]:
+                reasons.append(f"net_return_after_costs {ac_result.net_return_after_costs:.4f} <= {t['min_net_return_after_costs']}")
+            if ac_result.edge_after_cost_bps <= t["min_edge_after_cost_bps"]:
+                reasons.append(f"edge_after_cost_bps {ac_result.edge_after_cost_bps:.2f} <= {t['min_edge_after_cost_bps']}")
+            if ac_result.after_cost_sharpe < t["min_after_cost_sharpe"]:
+                reasons.append(f"after_cost_sharpe {ac_result.after_cost_sharpe:.2f} < {t['min_after_cost_sharpe']}")
+            if ac_result.after_cost_max_drawdown > t["max_after_cost_drawdown"]:
+                reasons.append(f"after_cost_max_drawdown {ac_result.after_cost_max_drawdown:.2%} > {t['max_after_cost_drawdown']:.2%}")
+            if wf_result.walk_forward_pass_rate < t["min_walk_forward_pass_rate"]:
+                reasons.append(f"walk_forward_pass_rate {wf_result.walk_forward_pass_rate:.2%} < {t['min_walk_forward_pass_rate']:.2%}")
+            if wf_result.number_of_valid_windows < t["min_valid_windows"]:
+                reasons.append(f"number_of_valid_windows {wf_result.number_of_valid_windows} < {t['min_valid_windows']}")
+            if of_result.overfitting_risk_level in ("HIGH", "EXTREME"):
+                reasons.append(f"overfitting_risk_level {of_result.overfitting_risk_level}")
+            if (ac_result.source_data_type == "IBKR_PAPER" and ac_result.fill_rate is not None
+                    and ac_result.fill_rate < t["min_ibkr_fill_rate"]):
+                reasons.append(f"fill_rate {ac_result.fill_rate:.2%} < {t['min_ibkr_fill_rate']:.2%}")
+            if ac_result.rejected_order_rate is not None and ac_result.rejected_order_rate > t["max_rejected_order_rate"]:
+                reasons.append(f"rejected_order_rate {ac_result.rejected_order_rate:.2%} > {t['max_rejected_order_rate']:.2%}")
+            if candidate.get("status") in (
+                StrategyStatus.IB_PAPER_ACTIVE.value, StrategyStatus.IB_PAPER_ELIGIBLE.value,
+            ):
+                unresolved = database.get_reconciliation_warnings_for_strategy(strategy_id, unresolved_only=True, limit=5)
+                if unresolved:
+                    reasons.append(f"{len(unresolved)} unresolved IBKR reconciliation warning(s)")
+
+            passed = len(reasons) == 0
+
+            if not dry_run:
+                database.save_profitability_validation({
+                    "strategy_id": strategy_id, "trading_date": trading_date,
+                    "source_data_type": ac_result.source_data_type, "passed": passed, "fail_reasons": reasons,
+                    "gross_metrics": {"gross_return": ac_result.gross_return, "gross_pnl": ac_result.gross_pnl},
+                    "after_cost_metrics": ac_result.to_dict(),
+                    "walk_forward_metrics": wf_result.to_dict(),
+                    "overfitting_metrics": of_result.to_dict(),
+                })
+
+            if passed:
+                passed_n += 1
+                if not dry_run and not database.event_exists_today(strategy_id, "PROFITABILITY_VALIDATION_PASSED"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id, "event_type": "PROFITABILITY_VALIDATION_PASSED",
+                        "reason": "Passed after-cost, walk-forward, and overfitting checks",
+                        "metadata": {
+                            "edge_after_cost_bps": ac_result.edge_after_cost_bps,
+                            "walk_forward_pass_rate": wf_result.walk_forward_pass_rate,
+                            "overfitting_risk_level": of_result.overfitting_risk_level,
+                        },
+                        "job_id": job_id, "dry_run": False,
+                    })
+            else:
+                failed_n += 1
+                if dry_run:
+                    continue
+                if not database.event_exists_today(strategy_id, "PROFITABILITY_VALIDATION_FAILED"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id, "event_type": "PROFITABILITY_VALIDATION_FAILED",
+                        "reason": "; ".join(reasons), "metadata": {"reasons": reasons}, "job_id": job_id, "dry_run": False,
+                    })
+                    severity = (
+                        "DEGRADED" if (of_result.overfitting_risk_level == "EXTREME" or len(reasons) >= 3)
+                        else "WATCHLIST"
+                    )
+                    state = (database.get_lifecycle(strategy_id) or {}).get("status")
+                    if state == StrategyLifecycleState.SHADOW.value:
+                        target = (
+                            StrategyLifecycleState.DEGRADED if severity == "DEGRADED"
+                            else StrategyLifecycleState.WATCHLIST
+                        )
+                        AutonomousLifecycleManager().transition(
+                            strategy_id, target, "; ".join(reasons),
+                            triggered_by="autonomous_pipeline", current_state=state,
+                        )
+
+        logger.info(
+            "Profitability validation: checked=%d passed=%d failed=%d "
+            "skipped_insufficient_data=%d high_overfitting_risk=%d dry_run=%s",
+            checked, passed_n, failed_n, skipped_insufficient, high_overfitting, dry_run,
+        )
+        return {
+            "checked": checked, "passed": passed_n, "failed": failed_n,
+            "skipped_insufficient_data": skipped_insufficient,
+            "high_overfitting_risk": high_overfitting, "dry_run": dry_run,
+        }
+
+    # ── Step 18: Live Readiness Evaluation ─────────────────────────────────────
 
     def _build_readiness_metrics(self, candidate: dict, shadow_session: dict | None) -> dict:
         train_m = _parse_json(candidate.get("train_metrics")) or {}
@@ -1979,6 +2240,29 @@ class PipelineOrchestrator:
                         "event_type":   "LIVE_READINESS_BLOCKED",
                         "reason":       f"Blocked — IBKR paper status is {candidate_status}",
                         "metadata":     {"blocking_stage": "ibkr_paper", "candidate_status": candidate_status},
+                        "job_id":       job_id,
+                        "dry_run":      False,
+                    })
+                continue
+
+            # A strategy must have a *passing* profitability_validations row
+            # before it can ever reach LIVE_READY — absence of a record (never
+            # evaluated / insufficient data) is treated the same as a fail,
+            # per the conservative "block, don't assume profitable" rule.
+            profitability = database.get_latest_profitability_validation(strategy_id)
+            if not profitability or not profitability.get("passed"):
+                blocked += 1
+                fail_reasons = (profitability or {}).get("fail_reasons") or ["no profitability_validation record"]
+                blocked_info.append({
+                    "id": strategy_id, "blocking_stage": "profitability_validation",
+                    "recommendations": [f"Profitability validation not passed: {'; '.join(fail_reasons)}"],
+                })
+                if not dry_run and not database.event_exists_today(strategy_id, "LIVE_READINESS_BLOCKED"):
+                    database.save_candidate_event({
+                        "candidate_id": strategy_id,
+                        "event_type":   "LIVE_READINESS_BLOCKED",
+                        "reason":       f"Blocked — profitability validation not passed: {'; '.join(fail_reasons)}",
+                        "metadata":     {"blocking_stage": "profitability_validation", "fail_reasons": fail_reasons},
                         "job_id":       job_id,
                         "dry_run":      False,
                     })
@@ -2224,6 +2508,7 @@ class PipelineOrchestrator:
         ibkr_sync_ctx     = context.get("ibkr_paper_sync", {})
         ibkr_recon_ctx    = context.get("ibkr_reconciliation", {})
         ibkr_gate_ctx     = context.get("ibkr_paper_performance_gate", {})
+        profitability_ctx = context.get("profitability_validation", {})
         readiness_ctx     = context.get("live_readiness_evaluation", {})
         lifecycle_ctx     = context.get("lifecycle_transition", {})
         decay_ctx    = context.get("decay_check", {})
@@ -2275,6 +2560,11 @@ class PipelineOrchestrator:
             "ibkr_reconciliation_failed": ibkr_recon_ctx.get("failed", 0),
             "ibkr_paper_gate_passed":  ibkr_gate_ctx.get("passed", 0),
             "ibkr_paper_gate_failed":  ibkr_gate_ctx.get("failed", 0),
+            "profitability_checked":   profitability_ctx.get("checked", 0),
+            "profitability_passed":    profitability_ctx.get("passed", 0),
+            "profitability_failed":    profitability_ctx.get("failed", 0),
+            "profitability_skipped_insufficient_data": profitability_ctx.get("skipped_insufficient_data", 0),
+            "profitability_high_overfitting_risk":     profitability_ctx.get("high_overfitting_risk", 0),
             "live_readiness_approved": readiness_ctx.get("approved", 0),
             "live_readiness_blocked":  readiness_ctx.get("blocked", 0),
             "awaiting_operator_signoff": awaiting_signoff,

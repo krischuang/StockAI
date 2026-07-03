@@ -68,10 +68,10 @@ from quant_platform.autonomous.orchestrator import (
 
 
 class TestPipelineStepsExtended:
-    """Phase 4.7/4.8 — pipeline extended from 8 to 20 steps (paper → shadow → IBKR paper → live-ready)."""
+    """Phase 4.7/4.8/4.9 — pipeline extended from 8 to 21 steps (paper → shadow → IBKR paper → profitability → live-ready)."""
 
-    def test_pipeline_has_20_steps(self):
-        assert len(PIPELINE_STEPS) == 20
+    def test_pipeline_has_21_steps(self):
+        assert len(PIPELINE_STEPS) == 21
 
     def test_legacy_8_steps_still_present_and_in_order(self):
         """Backward compatibility: none of the original 8 steps were removed or reordered."""
@@ -107,6 +107,12 @@ class TestPipelineStepsExtended:
         assert idx["shadow_decay_check"] < idx[ibkr_steps[0]]
         assert idx[ibkr_steps[-1]] < idx["live_readiness_evaluation"]
         assert [idx[s] for s in ibkr_steps] == sorted(idx[s] for s in ibkr_steps)
+
+    def test_profitability_validation_runs_before_live_readiness(self):
+        idx = {s: i for i, s in enumerate(PIPELINE_STEPS)}
+        assert "profitability_validation" in PIPELINE_STEPS
+        assert idx["ibkr_paper_performance_gate"] < idx["profitability_validation"]
+        assert idx["profitability_validation"] < idx["live_readiness_evaluation"]
 
 
 # ── shared fixtures ───────────────────────────────────────────────────────────

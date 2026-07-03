@@ -37,6 +37,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_autonomous_os_v3(conn)
         _upgrade_schema_hygiene_v1(conn)
         _upgrade_schema_ibkr_paper_v1(conn)
+        _upgrade_schema_profitability_v1(conn)
 
 
 @contextmanager
@@ -4229,6 +4230,93 @@ def get_all_ibkr_paper_strategy_states(limit: int = 200) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM ibkr_paper_strategy_state ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+# ── Profitability validation (Phase 4.9) ────────────────────────────────────
+
+def _upgrade_schema_profitability_v1(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS profitability_validations (
+            id                   TEXT PRIMARY KEY,
+            strategy_id          TEXT NOT NULL,
+            trading_date         TEXT NOT NULL,
+            source_data_type     TEXT NOT NULL DEFAULT 'NONE',
+            passed               INTEGER NOT NULL DEFAULT 0,
+            fail_reasons         TEXT NOT NULL DEFAULT '[]',
+            gross_metrics        TEXT NOT NULL DEFAULT '{}',
+            after_cost_metrics   TEXT NOT NULL DEFAULT '{}',
+            walk_forward_metrics TEXT NOT NULL DEFAULT '{}',
+            overfitting_metrics  TEXT NOT NULL DEFAULT '{}',
+            created_at           TEXT NOT NULL,
+            UNIQUE(strategy_id, trading_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_profitability_validations_strategy
+            ON profitability_validations(strategy_id, trading_date DESC);
+    """)
+
+
+def save_profitability_validation(data: dict) -> str:
+    """
+    Idempotent by (strategy_id, trading_date): a same-day rerun UPDATEs the
+    existing row (via ON CONFLICT) rather than inserting a duplicate — unlike
+    readiness_reports, this is not an append-only audit log.
+    """
+    vid = data.get("id") or str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO profitability_validations
+               (id, strategy_id, trading_date, source_data_type, passed, fail_reasons,
+                gross_metrics, after_cost_metrics, walk_forward_metrics, overfitting_metrics, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(strategy_id, trading_date) DO UPDATE SET
+                 source_data_type=excluded.source_data_type,
+                 passed=excluded.passed,
+                 fail_reasons=excluded.fail_reasons,
+                 gross_metrics=excluded.gross_metrics,
+                 after_cost_metrics=excluded.after_cost_metrics,
+                 walk_forward_metrics=excluded.walk_forward_metrics,
+                 overfitting_metrics=excluded.overfitting_metrics,
+                 created_at=excluded.created_at""",
+            (
+                vid, data["strategy_id"], data["trading_date"], data.get("source_data_type", "NONE"),
+                1 if data.get("passed") else 0, json.dumps(data.get("fail_reasons", [])),
+                json.dumps(data.get("gross_metrics", {})), json.dumps(data.get("after_cost_metrics", {})),
+                json.dumps(data.get("walk_forward_metrics", {})), json.dumps(data.get("overfitting_metrics", {})),
+                datetime.utcnow().isoformat(),
+            ),
+        )
+        row = conn.execute(
+            "SELECT id FROM profitability_validations WHERE strategy_id=? AND trading_date=?",
+            (data["strategy_id"], data["trading_date"]),
+        ).fetchone()
+    return row["id"] if row else vid
+
+
+def get_profitability_validation(strategy_id: str, trading_date: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM profitability_validations WHERE strategy_id=? AND trading_date=?",
+            (strategy_id, trading_date),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_latest_profitability_validation(strategy_id: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM profitability_validations WHERE strategy_id=? ORDER BY trading_date DESC LIMIT 1",
+            (strategy_id,),
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_profitability_validations(strategy_id: str, limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM profitability_validations WHERE strategy_id=? ORDER BY trading_date DESC LIMIT ?",
+            (strategy_id, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 

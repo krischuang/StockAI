@@ -32,9 +32,14 @@ _YF_STUB.download.return_value = pd.DataFrame()
 sys.modules.setdefault("yfinance", _YF_STUB)
 
 from quant_platform.core import database
+from quant_platform.autonomous import orchestrator as orchestrator_mod
 from quant_platform.autonomous.orchestrator import PipelineOrchestrator, PIPELINE_STEPS
 from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
 from quant_platform.execution.brokers.base import OrderSide, OrderType
+from quant_platform.governance.lifecycle_manager import AutonomousLifecycleManager, StrategyLifecycleState
+from quant_platform.analytics.after_cost_performance import AfterCostResult, SOURCE_SHADOW
+from quant_platform.validation.walk_forward import WalkForwardResult
+from quant_platform.validation.overfitting import OverfittingResult, RISK_LOW
 
 
 @pytest.fixture()
@@ -113,12 +118,27 @@ def _make_active_paper_session(
     return db.get_paper_session(session["id"])
 
 
+def _promote_to_shadow(db, cid: str) -> str:
+    session_id = str(uuid.uuid4())
+    db.create_shadow_session(
+        session_id=session_id, strategy_id=cid, strategy_name="Strat",
+        universe=["AAPL"], starting_capital=100_000.0,
+    )
+    for i in range(25):
+        db.save_shadow_pnl_snapshot(session_id, {
+            "date": f"2024-02-{i % 28 + 1:02d}", "equity": 100_000 + i * 50,
+            "cash": 50_000, "num_positions": 1, "realised_pnl": 10, "unrealised_pnl": 5,
+            "total_pnl": 15, "trades_today": 1,
+        })
+    return session_id
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Pipeline stage order
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestPipelineStageOrder:
-    def test_pipeline_includes_all_20_stages_in_order(self):
+    def test_pipeline_includes_all_21_stages_in_order(self):
         expected = [
             "scanner", "strategy_discovery", "candidate_selection", "suspicion_scoring",
             "paper_session_creation", "paper_trading_step", "paper_performance_gate",
@@ -126,6 +146,7 @@ class TestPipelineStageOrder:
             "ibkr_paper_eligibility_check", "ibkr_paper_order_generation",
             "ibkr_paper_order_submission", "ibkr_paper_sync",
             "ibkr_reconciliation", "ibkr_paper_performance_gate",
+            "profitability_validation",
             "live_readiness_evaluation", "lifecycle_transition", "decay_check", "report_generation",
         ]
         assert PIPELINE_STEPS == expected
@@ -137,7 +158,8 @@ class TestPipelineStageOrder:
         assert idx["shadow_session_creation"] < idx["shadow_trading_step"]
         assert idx["shadow_trading_step"] < idx["shadow_decay_check"]
         assert idx["shadow_decay_check"] < idx["ibkr_paper_eligibility_check"]
-        assert idx["ibkr_paper_performance_gate"] < idx["live_readiness_evaluation"]
+        assert idx["ibkr_paper_performance_gate"] < idx["profitability_validation"]
+        assert idx["profitability_validation"] < idx["live_readiness_evaluation"]
         assert idx["live_readiness_evaluation"] < idx["lifecycle_transition"]
         assert idx["lifecycle_transition"] < idx["decay_check"]
         assert idx["decay_check"] < idx["report_generation"]
@@ -302,6 +324,15 @@ class TestLiveReadinessEvaluation:
     def test_marks_strategy_live_ready_without_submitting_orders(self, db, monkeypatch):
         cid = _insert_candidate(db, train_sharpe=1.5, oos_sharpe=1.2, n_equity_points=300)
         self._promote_to_shadow(db, cid)
+
+        # Phase 4.9: live_readiness_evaluation now also requires a passing
+        # profitability_validations row (see the guard clause it added) —
+        # this test is about the readiness pipeline itself, so seed a pass.
+        db.save_profitability_validation({
+            "strategy_id": cid, "trading_date": "2024-03-01", "source_data_type": "SHADOW",
+            "passed": True, "fail_reasons": [],
+            "gross_metrics": {}, "after_cost_metrics": {}, "walk_forward_metrics": {}, "overfitting_metrics": {},
+        })
 
         # Make every automated stage pass except operator sign-off (which never auto-passes)
         monkeypatch.setattr(database, "count_recent_safety_violations", lambda hours=24: 0)
@@ -616,3 +647,216 @@ class TestShadowDecayCheck:
         assert result["blocked_info"][0]["blocking_stage"] == "shadow_decay"
         candidate = db.get_strategy_candidate(cid)
         assert candidate["status"] != "LIVE_READY"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Profitability validation stage (Phase 4.9)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _passing_ac_result(strategy_id: str) -> AfterCostResult:
+    return AfterCostResult(
+        strategy_id=strategy_id, source_data_type=SOURCE_SHADOW, trade_count=10,
+        net_return_after_costs=0.02, edge_after_cost_bps=15.0, after_cost_sharpe=1.2,
+        after_cost_max_drawdown=0.05, fill_rate=None, rejected_order_rate=None,
+        insufficient_data=False,
+    )
+
+
+def _failing_ac_result(strategy_id: str) -> AfterCostResult:
+    return AfterCostResult(
+        strategy_id=strategy_id, source_data_type=SOURCE_SHADOW, trade_count=10,
+        net_return_after_costs=-0.01, edge_after_cost_bps=-5.0, after_cost_sharpe=0.1,
+        after_cost_max_drawdown=0.05, fill_rate=None, rejected_order_rate=None,
+        insufficient_data=False,
+    )
+
+
+def _passing_wf_result(strategy_id: str) -> WalkForwardResult:
+    return WalkForwardResult(
+        strategy_id=strategy_id, walk_forward_pass_rate=0.8,
+        number_of_valid_windows=5, number_of_failed_windows=1, insufficient_data=False,
+    )
+
+
+def _passing_of_result(strategy_id: str) -> OverfittingResult:
+    return OverfittingResult(
+        strategy_id=strategy_id, family_key="k", family_size=1, overfitting_risk_level=RISK_LOW,
+    )
+
+
+class TestProfitabilityValidationStage:
+    def _patch_passing(self, monkeypatch):
+        monkeypatch.setattr(orchestrator_mod, "compute_after_cost_performance",
+                             lambda sid, **kw: _passing_ac_result(sid))
+        monkeypatch.setattr(PipelineOrchestrator, "_run_walk_forward_for_candidate",
+                             lambda self, sid, cand: _passing_wf_result(sid))
+        monkeypatch.setattr(orchestrator_mod, "evaluate_overfitting_risk",
+                             lambda cand, pop: _passing_of_result(cand["id"]))
+
+    def test_passing_profitability_validation_persists_pass_and_emits_event(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        result = orch._step_profitability_validation("job-1", {"__dry_run__": False})
+
+        assert result["checked"] == 1
+        assert result["passed"] == 1
+        assert result["failed"] == 0
+        assert result["skipped_insufficient_data"] == 0
+
+        row = db.get_latest_profitability_validation(cid)
+        assert row is not None
+        assert row["passed"] == 1
+        assert row["source_data_type"] == SOURCE_SHADOW
+
+        events = db.get_candidate_events(cid)
+        assert any(e["event_type"] == "PROFITABILITY_VALIDATION_PASSED" for e in events)
+
+    def test_failing_profitability_validation_blocks_live_ready(self, db, monkeypatch):
+        cid = _insert_candidate(db, train_sharpe=1.5, oos_sharpe=1.2, n_equity_points=300)
+        _promote_to_shadow(db, cid)
+        monkeypatch.setattr(orchestrator_mod, "compute_after_cost_performance",
+                             lambda sid, **kw: _failing_ac_result(sid))
+        monkeypatch.setattr(PipelineOrchestrator, "_run_walk_forward_for_candidate",
+                             lambda self, sid, cand: _passing_wf_result(sid))
+        monkeypatch.setattr(orchestrator_mod, "evaluate_overfitting_risk",
+                             lambda cand, pop: _passing_of_result(cand["id"]))
+
+        orch = PipelineOrchestrator(dry_run=False)
+        pv_result = orch._step_profitability_validation("job-1", {"__dry_run__": False})
+        assert pv_result["failed"] == 1
+
+        events = db.get_candidate_events(cid)
+        failed_events = [e for e in events if e["event_type"] == "PROFITABILITY_VALIDATION_FAILED"]
+        assert len(failed_events) == 1
+        assert "after_cost_sharpe" in failed_events[0]["reason"] or "net_return_after_costs" in failed_events[0]["reason"]
+
+        # live_readiness_evaluation must refuse this strategy even though its
+        # own thresholds would otherwise pass — the profitability guard is
+        # checked before the readiness pipeline ever runs.
+        monkeypatch.setattr(database, "count_recent_safety_violations", lambda hours=24: 0)
+        monkeypatch.setattr(database, "count_critical_reconciliation_mismatches", lambda: 0)
+        from quant_platform.execution import readiness as readiness_mod
+        monkeypatch.setattr(
+            readiness_mod.LiveReadinessPipeline, "__init__",
+            lambda self, thresholds=None: setattr(
+                self, "thresh",
+                readiness_mod.ReadinessThresholds(
+                    min_backtest_days=100, min_paper_days=0, min_shadow_days=0,
+                    require_monte_carlo=False, require_alpha_tracking=False,
+                    min_paper_runner_days=0,
+                ),
+            ),
+        )
+        readiness_result = orch._step_live_readiness_evaluation("job-1", {"__dry_run__": False})
+        assert readiness_result["approved"] == 0
+        assert readiness_result["blocked"] == 1
+        assert readiness_result["blocked_info"][0]["blocking_stage"] == "profitability_validation"
+        candidate = db.get_strategy_candidate(cid)
+        assert candidate["status"] != "LIVE_READY"
+
+    def test_passing_profitability_validation_allows_live_readiness_to_proceed(self, db, monkeypatch):
+        cid = _insert_candidate(db, train_sharpe=1.5, oos_sharpe=1.2, n_equity_points=300)
+        _promote_to_shadow(db, cid)
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        orch._step_profitability_validation("job-1", {"__dry_run__": False})
+
+        monkeypatch.setattr(database, "count_recent_safety_violations", lambda hours=24: 0)
+        monkeypatch.setattr(database, "count_critical_reconciliation_mismatches", lambda: 0)
+        from quant_platform.execution import readiness as readiness_mod
+        monkeypatch.setattr(
+            readiness_mod.LiveReadinessPipeline, "__init__",
+            lambda self, thresholds=None: setattr(
+                self, "thresh",
+                readiness_mod.ReadinessThresholds(
+                    min_backtest_days=100, min_paper_days=0, min_shadow_days=10,
+                    require_monte_carlo=False, require_alpha_tracking=False,
+                    min_paper_runner_days=0,
+                ),
+            ),
+        )
+        readiness_result = orch._step_live_readiness_evaluation("job-1", {"__dry_run__": False})
+
+        # It must NOT be blocked at the profitability stage specifically —
+        # it may still be evaluated (and even approved) by the readiness pipeline.
+        blocking_stages = [b["blocking_stage"] for b in readiness_result["blocked_info"]]
+        assert "profitability_validation" not in blocking_stages
+
+    def test_idempotent_same_day_rerun_does_not_duplicate_events_or_rows(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        orch._step_profitability_validation("job-1", {"__dry_run__": False})
+        orch._step_profitability_validation("job-2", {"__dry_run__": False})
+
+        events = [e for e in db.get_candidate_events(cid) if e["event_type"] == "PROFITABILITY_VALIDATION_PASSED"]
+        assert len(events) == 1
+
+        rows = db.get_profitability_validations(cid)
+        assert len(rows) == 1  # UPSERT by (strategy_id, trading_date), not a new row per run
+
+    def test_degraded_strategies_are_skipped(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        AutonomousLifecycleManager().transition(
+            cid, StrategyLifecycleState.DEGRADED, "test setup",
+            triggered_by="test", current_state=StrategyLifecycleState.SHADOW.value,
+        )
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        result = orch._step_profitability_validation("job-1", {"__dry_run__": False})
+
+        assert result["checked"] == 0
+        assert db.get_latest_profitability_validation(cid) is None
+
+    def test_retired_strategies_are_skipped(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        mgr = AutonomousLifecycleManager()
+        mgr.transition(cid, StrategyLifecycleState.DEGRADED, "t", triggered_by="test", current_state="shadow")
+        mgr.transition(cid, StrategyLifecycleState.RETIRED, "t", triggered_by="test", current_state="degraded")
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        result = orch._step_profitability_validation("job-1", {"__dry_run__": False})
+
+        assert result["checked"] == 0
+
+    def test_insufficient_data_is_skipped_not_failed(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        insufficient = AfterCostResult(
+            strategy_id=cid, source_data_type="NONE", trade_count=0, insufficient_data=True,
+            notes=["not enough trades"],
+        )
+        monkeypatch.setattr(orchestrator_mod, "compute_after_cost_performance", lambda sid, **kw: insufficient)
+
+        orch = PipelineOrchestrator(dry_run=False)
+        result = orch._step_profitability_validation("job-1", {"__dry_run__": False})
+
+        assert result["checked"] == 1
+        assert result["skipped_insufficient_data"] == 1
+        assert result["passed"] == 0
+        assert result["failed"] == 0
+
+        row = db.get_latest_profitability_validation(cid)
+        assert row["passed"] == 0
+        assert "insufficient_data" in row["fail_reasons"]
+
+    def test_dry_run_does_not_persist_or_emit_events(self, db, monkeypatch):
+        cid = _insert_candidate(db)
+        _promote_to_shadow(db, cid)
+        self._patch_passing(monkeypatch)
+
+        orch = PipelineOrchestrator(dry_run=True)
+        orch._step_profitability_validation("job-1", {"__dry_run__": True})
+
+        assert db.get_latest_profitability_validation(cid) is None
+        assert db.get_candidate_events(cid) == []
