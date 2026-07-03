@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useState, useCallback } from 'react'
+import { formatSydneyDateTime, formatSydneyTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface IBKRStatus {
   live_trading_enabled: boolean
@@ -24,7 +25,7 @@ interface IBKRStatus {
     total_approved: number
     total_rejected: number
     recent_executions: Array<{
-      id: number
+      id: string
       symbol: string
       side: string
       quantity: number
@@ -35,7 +36,7 @@ interface IBKRStatus {
       error_type: string | null
     }>
     safety_rejections: Array<{
-      id: number
+      id: string
       symbol: string
       side: string
       quantity: number
@@ -113,7 +114,7 @@ export default function SupervisorPage() {
       const res = await fetch(`${API}/api/ibkr/status`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       setStatus(await res.json())
-      setLastRefresh(new Date().toLocaleTimeString())
+      setLastRefresh(formatSydneyTime(new Date()))
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -172,7 +173,7 @@ export default function SupervisorPage() {
             {s.kill_switch.reason && <p className="text-red-400 text-sm mt-0.5">{s.kill_switch.reason}</p>}
             {s.kill_switch.activated_at && (
               <p className="text-gray-500 text-xs mt-1">
-                Since {new Date(s.kill_switch.activated_at).toLocaleString()}
+                Since {formatSydneyDateTime(s.kill_switch.activated_at)}
               </p>
             )}
           </div>
@@ -253,7 +254,7 @@ export default function SupervisorPage() {
             label="Last Heartbeat"
             value={
               s?.runner.last_heartbeat_at
-                ? new Date(s.runner.last_heartbeat_at).toLocaleTimeString()
+                ? formatSydneyTime(s.runner.last_heartbeat_at)
                 : '—'
             }
           />
@@ -275,7 +276,7 @@ export default function SupervisorPage() {
             label="Last Run"
             value={
               s?.reconciliation.last_run_at
-                ? new Date(s.reconciliation.last_run_at).toLocaleString()
+                ? formatSydneyDateTime(s.reconciliation.last_run_at)
                 : 'Never'
             }
           />
@@ -319,7 +320,7 @@ export default function SupervisorPage() {
             label="Activated At"
             value={
               s?.kill_switch.activated_at
-                ? new Date(s.kill_switch.activated_at).toLocaleString()
+                ? formatSydneyDateTime(s.kill_switch.activated_at)
                 : '—'
             }
           />
@@ -357,7 +358,7 @@ export default function SupervisorPage() {
               {s.execution.recent_executions.map(e => (
                 <tr key={e.id} className="border-b border-gray-700/50 hover:bg-gray-700/30">
                   <td className="p-3 text-gray-500">
-                    {new Date(e.submitted_at).toLocaleTimeString()}
+                    {formatSydneyTime(e.submitted_at)}
                   </td>
                   <td className="p-3 font-mono font-bold text-white">{e.symbol}</td>
                   <td className="p-3">
@@ -414,7 +415,7 @@ export default function SupervisorPage() {
               {s.execution.safety_rejections.map(r => (
                 <tr key={r.id} className="border-b border-gray-700/50 hover:bg-gray-700/30">
                   <td className="p-3 text-gray-500">
-                    {new Date(r.submitted_at).toLocaleTimeString()}
+                    {formatSydneyTime(r.submitted_at)}
                   </td>
                   <td className="p-3 font-mono font-bold text-white">{r.symbol}</td>
                   <td className="p-3">

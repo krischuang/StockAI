@@ -2763,6 +2763,19 @@ def get_execution_audit(
     return [_row_to_dict(r) for r in rows]
 
 
+def get_execution_audit_counts() -> dict:
+    """All-time submitted/approved/rejected counts from execution_audit."""
+    with _connect() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS total,
+                      SUM(safety_approved) AS approved
+               FROM execution_audit"""
+        ).fetchone()
+    total = int(row["total"]) if row and row["total"] is not None else 0
+    approved = int(row["approved"]) if row and row["approved"] is not None else 0
+    return {"total": total, "approved": approved, "rejected": total - approved}
+
+
 # ── Paper runner heartbeats ───────────────────────────────────────────────────
 
 def save_paper_runner_heartbeat(

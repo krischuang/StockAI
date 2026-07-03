@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useState, useCallback } from 'react'
+import { formatSydneyDateTime, formatSydneyTime, todaySydneyISODate } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface Health {
   reachable: boolean
@@ -120,7 +121,8 @@ interface IBKRPaperStrategy {
   unresolved_warnings: Array<{ warning_type: string; symbol: string; severity: string; details: string }>
 }
 interface IBKRStatus {
-  connected: boolean; authenticated: boolean; account_id: string; live_trading_enabled: boolean
+  live_trading_enabled: boolean
+  connection: { reachable: boolean; authenticated: boolean; account_id: string | null; error: string | null }
 }
 interface KillSwitch { enabled: boolean; reason?: string }
 interface AccountSnapshot {
@@ -152,7 +154,7 @@ function IBKRAutonomousPaperTab() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const today = new Date().toISOString().slice(0, 10)
+      const today = todaySydneyISODate()
       const [s, ks, strat, dec, ord, snap] = await Promise.all([
         fetch(`${API}/api/ibkr/status`).then(r => r.json()).catch(() => null),
         fetch(`${API}/api/safety/kill-switch`).then(r => r.json()).catch(() => null),
@@ -193,22 +195,22 @@ function IBKRAutonomousPaperTab() {
         <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
           <div className="text-gray-500 text-xs">Gateway</div>
           <div className="flex items-center mt-1">
-            <StatusDot ok={!!status?.connected} />
-            <span className="text-gray-200 text-sm">{status?.connected ? 'Connected' : 'Disconnected'}</span>
+            <StatusDot ok={!!status?.connection.reachable} />
+            <span className="text-gray-200 text-sm">{status?.connection.reachable ? 'Connected' : 'Disconnected'}</span>
           </div>
         </div>
         <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
           <div className="text-gray-500 text-xs">Authenticated</div>
           <div className="flex items-center mt-1">
-            <StatusDot ok={!!status?.authenticated} />
+            <StatusDot ok={!!status?.connection.authenticated} />
             <span className="text-gray-200 text-sm">
-              {status?.authenticated ? 'Yes' : 'Manual login required'}
+              {status?.connection.authenticated ? 'Yes' : 'Manual login required'}
             </span>
           </div>
         </div>
         <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
           <div className="text-gray-500 text-xs">Paper Account</div>
-          <div className="text-gray-200 text-sm mt-1 font-mono">{maskAccountId(status?.account_id || '')}</div>
+          <div className="text-gray-200 text-sm mt-1 font-mono">{maskAccountId(status?.connection.account_id || '')}</div>
         </div>
         <div className={`rounded-lg p-3 border ${killSwitch?.enabled ? 'bg-red-950 border-red-700' : 'bg-gray-800 border-gray-700'}`}>
           <div className="text-gray-500 text-xs">Kill Switch</div>
@@ -234,7 +236,7 @@ function IBKRAutonomousPaperTab() {
         </div>
         <div className="bg-gray-800 border border-gray-700 rounded-lg p-3">
           <div className="text-gray-500 text-xs">Last Sync</div>
-          <div className="text-gray-300 text-xs mt-1">{snapshot?.snapshot_at ? new Date(snapshot.snapshot_at).toLocaleTimeString() : '—'}</div>
+          <div className="text-gray-300 text-xs mt-1">{snapshot?.snapshot_at ? formatSydneyTime(snapshot.snapshot_at) : '—'}</div>
         </div>
       </div>
 
@@ -354,7 +356,7 @@ function IBKRAutonomousPaperTab() {
                   <span className={`px-2 py-0.5 rounded text-xs ${ORDER_STATUS_STYLE[o.status] || 'bg-gray-700 text-gray-300'}`}>{o.status}</span>
                 </td>
                 <td className="px-3 py-2 text-gray-500 font-mono">{o.broker_order_id || '—'}</td>
-                <td className="px-3 py-2 text-gray-500">{new Date(o.submitted_at).toLocaleString()}</td>
+                <td className="px-3 py-2 text-gray-500">{formatSydneyDateTime(o.submitted_at)}</td>
               </tr>
             ))}
           </tbody>
@@ -432,7 +434,7 @@ export default function IBKRPage() {
       console.error(e)
     } finally {
       setLoading(false)
-      setLastRefresh(new Date().toLocaleTimeString())
+      setLastRefresh(formatSydneyTime(new Date()))
     }
   }, [])
 
@@ -815,7 +817,7 @@ export default function IBKRPage() {
                         </span>
                       </td>
                       <td className="p-3 text-gray-500">
-                        {o.submitted_at ? new Date(o.submitted_at).toLocaleTimeString() : '—'}
+                        {o.submitted_at ? formatSydneyTime(o.submitted_at) : '—'}
                       </td>
                       <td className="p-3 text-center">
                         {(o.status === 'pending' || o.status === 'partial') && (

@@ -1474,8 +1474,15 @@ class TestIBKRStatusAPI(unittest.TestCase):
                     return_value=adapter or MagicMock()),
               patch("quant_platform.api.ibkr_router.database") as mock_db):
             mock_db.get_execution_audit.return_value = []
-            mock_db.get_reconciliation_warnings.return_value = []
+            mock_db.get_execution_audit_counts.return_value = {
+                "total": 0, "approved": 0, "rejected": 0,
+            }
+            mock_db.get_reconciliation_runs.return_value = []
             mock_db.get_latest_runner_heartbeat.return_value = None
+            mock_db.get_runner_days_active.return_value = 0
+            mock_db.get_kill_switch_state.return_value = {
+                "enabled": 0, "reason": "", "changed_at": None,
+            }
             return get_ibkr_status()
 
     def test_status_always_shows_live_trading_disabled(self):
@@ -1485,10 +1492,14 @@ class TestIBKRStatusAPI(unittest.TestCase):
 
     def test_status_includes_required_keys(self):
         result = self._call_status()
-        for key in ("connected", "authenticated", "account_id", "paper_only",
-                    "open_positions", "open_orders_count", "recent_executions",
-                    "recent_safety_rejections", "recent_reconciliation_warnings"):
+        for key in ("live_trading_enabled", "connection", "account",
+                    "execution", "reconciliation", "runner", "kill_switch"):
             self.assertIn(key, result, f"Missing key: {key}")
+        for key in ("reachable", "authenticated", "paper_only", "account_id", "error"):
+            self.assertIn(key, result["connection"], f"Missing connection key: {key}")
+        for key in ("total_submitted", "total_approved", "total_rejected",
+                    "recent_executions", "safety_rejections"):
+            self.assertIn(key, result["execution"], f"Missing execution key: {key}")
 
     def test_status_uses_public_adapter_health(self):
         """Status endpoint must call adapter.health() — not adapter._ibkr.*"""
@@ -1497,11 +1508,17 @@ class TestIBKRStatusAPI(unittest.TestCase):
         mock_adapter.health.return_value = {"reachable": True, "authenticated": True}
         mock_adapter.get_all_positions.return_value = []
         mock_adapter.get_open_orders.return_value = []
+        mock_adapter.get_account.return_value = MagicMock(
+            equity=100.0, num_positions=0, currency="USD",
+        )
+        mock_adapter.get_pnl.return_value = {"daily_pnl": 0.0}
 
-        self._call_status(adapter=mock_adapter)
+        result = self._call_status(adapter=mock_adapter)
         mock_adapter.health.assert_called_once()
         # Private attrs must not have been touched
         self.assertNotIn("_ibkr", mock_adapter.__dict__)
+        self.assertTrue(result["connection"]["reachable"])
+        self.assertIsNotNone(result["account"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

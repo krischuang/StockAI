@@ -33,6 +33,7 @@ GET  /api/ibkr/paper/account-snapshot  Latest immutable broker-state snapshot(s)
 
 from __future__ import annotations
 
+import json
 import logging
 
 from fastapi import APIRouter, HTTPException
@@ -461,97 +462,149 @@ def tickle():
 @router.get("/status")
 def get_ibkr_status():
     """
-    Full IBKR Paper connection and system health summary.
+    Full IBKR Paper connection and system health summary for the Supervisor
+    dashboard: connection/auth state, account snapshot, execution stats,
+    reconciliation state, paper runner heartbeat, and kill switch state.
 
-    Returns a snapshot suitable for a supervisor dashboard:
-      - Connection and authentication status
-      - Account ID (must be a DU paper account)
-      - Recent execution attempts
-      - Recent safety rejections
-      - Recent reconciliation warnings
-      - Paper runner state
-      - live_trading_enabled is always false
+    live_trading_enabled is always false.
     """
-    status: dict = {
-        "live_trading_enabled": False,   # live trading is NOT enabled
-        "connected": False,
+    connection: dict = {
+        "reachable": False,
         "authenticated": False,
-        "account_id": "",
         "paper_only": True,
-        "open_positions": [],
-        "open_orders_count": 0,
-        "recent_executions": [],
-        "recent_safety_rejections": [],
-        "recent_reconciliation_warnings": [],
-        "paper_runner": None,
+        "account_id": None,
         "error": None,
     }
+    account: dict | None = None
 
     try:
         adapter = _get_adapter()
-        status["account_id"] = adapter.account_id
+        connection["account_id"] = adapter.account_id
 
         health = adapter.health()
-        status["connected"] = health.get("reachable", False)
-        status["authenticated"] = health.get("authenticated", False)
+        connection["reachable"] = health.get("reachable", False)
+        connection["authenticated"] = health.get("authenticated", False)
 
-        if status["connected"]:
+        if connection["reachable"]:
             try:
-                positions = adapter.get_all_positions()
-                status["open_positions"] = [
-                    {"symbol": p.symbol, "quantity": p.quantity,
-                     "market_value": p.market_value}
-                    for p in positions
-                ]
-                orders = adapter.get_open_orders()
-                status["open_orders_count"] = len(orders)
+                acc = adapter.get_account()
+                pnl = adapter.get_pnl()
+                account = {
+                    "equity": acc.equity,
+                    "daily_pnl": pnl.get("daily_pnl"),
+                    "num_positions": acc.num_positions,
+                    "currency": acc.currency,
+                }
             except Exception as exc:
-                status["error"] = f"positions/orders: {exc}"
+                connection["error"] = f"account: {exc}"
 
     except HTTPException as exc:
-        status["error"] = exc.detail
+        connection["error"] = exc.detail
     except Exception as exc:
-        status["error"] = str(exc)
+        connection["error"] = str(exc)
 
-    # Recent executions
+    # Execution stats + recent executions/rejections
     try:
-        status["recent_executions"] = database.get_execution_audit(limit=10)
+        recent = database.get_execution_audit(limit=10)
     except Exception:
-        pass
-
-    # Recent safety rejections
+        recent = []
     try:
-        all_recent = database.get_execution_audit(limit=200)
-        status["recent_safety_rejections"] = [
-            r for r in all_recent if not r.get("safety_approved")
-        ][:10]
+        counts = database.get_execution_audit_counts()
     except Exception:
-        pass
+        counts = {"total": 0, "approved": 0, "rejected": 0}
 
-    # Recent unresolved reconciliation warnings
+    recent_executions = [
+        {
+            "id": r.get("request_id"),
+            "symbol": r.get("symbol"),
+            "side": r.get("side"),
+            "quantity": r.get("quantity"),
+            "trading_mode": r.get("trading_mode"),
+            "safety_approved": bool(r.get("safety_approved")),
+            "submitted_at": r.get("timestamp"),
+            "latency_ms": r.get("latency_ms") or None,
+            "error_type": r.get("error_type") or None,
+        }
+        for r in recent
+    ]
+    safety_rejections = [
+        {
+            "id": r.get("request_id"),
+            "symbol": r.get("symbol"),
+            "side": r.get("side"),
+            "quantity": r.get("quantity"),
+            "submitted_at": r.get("timestamp"),
+            "violation_reason": r.get("rejection_reason") or None,
+        }
+        for r in recent if not r.get("safety_approved")
+    ]
+
+    execution = {
+        "total_submitted": counts.get("total", 0),
+        "total_approved": counts.get("approved", 0),
+        "total_rejected": counts.get("rejected", 0),
+        "recent_executions": recent_executions,
+        "safety_rejections": safety_rejections,
+    }
+
+    # Reconciliation — most recent run
     try:
-        status["recent_reconciliation_warnings"] = database.get_reconciliation_warnings(
-            unresolved_only=True, limit=10
-        )
+        runs = database.get_reconciliation_runs(limit=1)
+        last_run = runs[0] if runs else None
     except Exception:
-        pass
+        last_run = None
+    reconciliation = {
+        "last_run_at": last_run.get("run_at") if last_run else None,
+        "last_run_status": last_run.get("status") if last_run else None,
+        "critical_mismatch_count": (last_run.get("critical_count") or 0) if last_run else 0,
+        "warning_count": (last_run.get("warning_count") or 0) if last_run else 0,
+    }
 
-    # Paper runner state
+    # Paper runner heartbeat
+    runner_id = "paper_runner_1"
     try:
-        runner_id = "paper_runner_1"
         hb = database.get_latest_runner_heartbeat(runner_id)
-        if hb:
-            status["paper_runner"] = {
-                "runner_id": runner_id,
-                "status": hb.get("status"),
-                "last_heartbeat": hb.get("timestamp"),
-                "pnl_snapshot": hb.get("pnl_snapshot"),
-                "last_error": hb.get("last_error") or None,
-            }
     except Exception:
-        pass
+        hb = None
+    signals_last_tick = 0
+    if hb and hb.get("signals"):
+        try:
+            signals_last_tick = len(json.loads(hb["signals"]))
+        except Exception:
+            signals_last_tick = 0
+    try:
+        days_active = database.get_runner_days_active(runner_id)
+    except Exception:
+        days_active = 0
+    runner = {
+        "last_heartbeat_at": hb.get("timestamp") if hb else None,
+        "status": hb.get("status") if hb else None,
+        "pnl_snapshot": hb.get("pnl_snapshot") if hb else None,
+        "signals_last_tick": signals_last_tick,
+        "days_active": days_active,
+    }
 
-    return status
+    # Kill switch
+    try:
+        ks = database.get_kill_switch_state()
+    except Exception:
+        ks = {"enabled": 0, "reason": "", "changed_at": None}
+    ks_enabled = bool(ks.get("enabled"))
+    kill_switch = {
+        "active": ks_enabled,
+        "activated_at": ks.get("changed_at") if ks_enabled else None,
+        "reason": (ks.get("reason") or None) if ks_enabled else None,
+    }
+
+    return {
+        "live_trading_enabled": False,   # live trading is NOT enabled
+        "connection": connection,
+        "account": account,
+        "execution": execution,
+        "reconciliation": reconciliation,
+        "runner": runner,
+        "kill_switch": kill_switch,
+    }
 
 
 # ── PnL reconciliation ────────────────────────────────────────────────────────
