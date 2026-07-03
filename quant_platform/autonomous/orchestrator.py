@@ -105,13 +105,13 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, date
 from typing import Any
 
 import numpy as np
 
 from ..analytics.after_cost_performance import compute_after_cost_performance
 from ..core import database
+from ..core.timeutils import now_syd, now_syd_iso, today_syd, parse_syd
 from ..execution import ibkr_paper_pipeline
 from ..execution.adapters import ExecutionService, IBKRPaperBrokerAdapter, ShadowBrokerAdapter
 from ..execution.costs import CostConfig, TransactionCostEngine
@@ -238,7 +238,7 @@ _running_job_id: str | None = None
 
 
 def _now() -> str:
-    return datetime.utcnow().isoformat()
+    return now_syd_iso()
 
 
 # ── Suspicion scoring ─────────────────────────────────────────────────────────
@@ -606,8 +606,8 @@ class PipelineOrchestrator:
         if not self.max_runtime_minutes:
             return False
         try:
-            start_dt = datetime.fromisoformat(started_at)
-            elapsed = (datetime.utcnow() - start_dt).total_seconds() / 60
+            start_dt = parse_syd(started_at)
+            elapsed = (now_syd() - start_dt).total_seconds() / 60
             return elapsed > self.max_runtime_minutes
         except Exception:
             return False
@@ -808,30 +808,71 @@ class PipelineOrchestrator:
             symbols   = [r.symbol for r in results]
             top_scores = [{"symbol": r.symbol, "score": r.score} for r in results[:10]]
             logger.info("Scanner: %d symbols ranked, top=%s", len(results), symbols[:5])
-            return {"symbols_found": len(results), "top_symbols": top_scores}
+            return {"symbols_found": len(results), "symbols": symbols, "top_symbols": top_scores}
         except ImportError:
             logger.warning("Scanner skipped: live_trader module not available")
-            return {"symbols_found": 0, "top_symbols": [], "skipped": True}
+            return {"symbols_found": 0, "symbols": [], "top_symbols": [], "skipped": True}
 
     # ── Step 2: Strategy Discovery ────────────────────────────────────────────
 
     async def _step_strategy_discovery(self, job_id: str, context: dict | None = None) -> dict:
         run_id   = str(uuid.uuid4())
-        dry_run  = (context or {}).get("__dry_run__", False)
+        context  = context or {}
+        dry_run  = context.get("__dry_run__", False)
         pipeline = StrategyDiscoveryPipeline(
             filter_config=None,
             ranking_weights=None,
         )
+
+        # Wire the daily scanner's ranked symbols into discovery as dynamic
+        # "SCANNER_TOP_N" universes, so this step actually evaluates what the
+        # scanner surfaced instead of only the static hardcoded UNIVERSES.
+        # generate_candidates() expands template x params x universes, so a
+        # single universe caps total unique combos well below n_strategies
+        # (e.g. ~86 for the current template set); sharding the scanner's
+        # symbols across a handful of universes lets every template run
+        # against multiple scanner-sourced symbol subsets, so discovery can
+        # actually reach the requested scale instead of being silently capped.
+        # Falls back to the default universes when the scanner found nothing
+        # (e.g. skipped due to a missing dependency) so discovery still runs.
+        scanner_ctx     = context.get("scanner", {})
+        scanner_symbols = [s for s in (scanner_ctx.get("symbols") or []) if s]
+        universes:        list[str] | None = None
+        universe_symbols: dict[str, list[str]] | None = None
+        if scanner_symbols:
+            shard_size = 5
+            shards = [
+                scanner_symbols[i:i + shard_size]
+                for i in range(0, len(scanner_symbols), shard_size)
+            ]
+            universe_symbols = {
+                f"SCANNER_TOP_{i + 1}": shard for i, shard in enumerate(shards)
+            }
+            universes = list(universe_symbols.keys())
+            logger.info(
+                "[job %s] Strategy discovery using %d scanner-ranked symbols "
+                "split into %d universes: %s",
+                job_id[:8], len(scanner_symbols), len(universes), scanner_symbols[:10],
+            )
+        else:
+            logger.info(
+                "[job %s] Strategy discovery: no scanner symbols available, "
+                "falling back to default universes",
+                job_id[:8],
+            )
+
         database.create_sd_run(run_id=run_id, config=json.dumps({
             "source": "autonomous_os",
             "job_id": job_id,
             "dry_run": dry_run,
+            "universes": universes,
         }))
         await pipeline.run(
             run_id=run_id,
             n_strategies=self.n_strategies,
-            universes=None,
+            universes=universes,
             templates=None,
+            universe_symbols=universe_symbols,
         )
         # Mark candidates as dry_run=1 so they are excluded from production flows
         marked = 0
@@ -1020,6 +1061,23 @@ class PipelineOrchestrator:
                     "job_id":       job_id,
                     "dry_run":      dry_run,
                 })
+                if not database.recommendation_exists(job_id, cid, "review_required"):
+                    database.save_autonomous_recommendation({
+                        "job_id":              job_id,
+                        "recommendation_type": "review_required",
+                        "candidate_id":        cid,
+                        "title":               f"Review required: {candidate_name}",
+                        "reason":              (
+                            "PASSED_WITH_WARNINGS — requires human review before promotion: "
+                            + "; ".join(warning_reasons)
+                        ),
+                        "data": {
+                            "warning_reasons": warning_reasons,
+                            "dry_run":         dry_run,
+                        },
+                        "status":  "pending",
+                        "dry_run": dry_run,
+                    })
                 skipped += 1
                 continue
 
@@ -1254,7 +1312,7 @@ class PipelineOrchestrator:
 
             started_at = sess.get("started_at") or _now()
             try:
-                days = (datetime.utcnow() - datetime.fromisoformat(started_at)).days
+                days = (now_syd() - parse_syd(started_at)).days
             except Exception:
                 days = 0
 
@@ -1535,8 +1593,8 @@ class PipelineOrchestrator:
             stale_days = 0
             if snapshots:
                 try:
-                    last_dt = datetime.fromisoformat(str(snapshots[-1].get("date") or ""))
-                    stale_days = (datetime.utcnow() - last_dt).days
+                    last_dt = parse_syd(str(snapshots[-1].get("date") or ""))
+                    stale_days = (now_syd() - last_dt).days
                 except ValueError:
                     stale_days = 0
             if stale_days > t["max_stale_days"]:
@@ -1681,7 +1739,7 @@ class PipelineOrchestrator:
         IBKRLiveBrokerAdapter.
         """
         dry_run = context.get("__dry_run__", False)
-        trading_date = date.today().isoformat()
+        trading_date = today_syd().isoformat()
 
         cfg = database.get_portfolio_risk_config()
         if not cfg.get("enabled", 1):
@@ -1799,7 +1857,7 @@ class PipelineOrchestrator:
             database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ELIGIBLE.value, limit=200, exclude_dry_run=True)
             + database.get_strategy_candidates(status=StrategyStatus.IB_PAPER_ACTIVE.value, limit=200, exclude_dry_run=True)
         )
-        trading_date = date.today().isoformat()
+        trading_date = today_syd().isoformat()
         decisions_generated = 0
         errors: list[str] = []
         allocations_by_strategy = context.get("portfolio_allocation_and_risk_check", {}).get(
@@ -1846,7 +1904,7 @@ class PipelineOrchestrator:
                 "skipped": True, "skipped_reason": f"IBKR not configured: {exc}",
             }
 
-        trading_date = date.today().isoformat()
+        trading_date = today_syd().isoformat()
         pending = [
             d for d in database.get_ibkr_paper_decisions(trading_date=trading_date, limit=500)
             if d.get("status") == "generated"
@@ -2146,7 +2204,7 @@ class PipelineOrchestrator:
         """
         dry_run = context.get("__dry_run__", False)
         t = self.profitability_thresholds
-        trading_date = date.today().isoformat()
+        trading_date = today_syd().isoformat()
 
         shadow_sessions = database.list_shadow_sessions(status="active")
         by_strategy = {s["strategy_id"]: s for s in shadow_sessions}
@@ -2790,7 +2848,7 @@ class PipelineOrchestrator:
 
         report_id = database.save_autonomous_report({
             "job_id":                  job_id,
-            "report_date":             date.today().isoformat(),
+            "report_date":             today_syd().isoformat(),
             "candidates_tested":       sel_ctx.get("total_passed", 0),
             "candidates_promoted":     promo_ctx.get("promoted", 0),
             "paper_sessions_updated":  pt_ctx.get("sessions_updated", 0),
@@ -2803,7 +2861,7 @@ class PipelineOrchestrator:
             "started_at":              context.get("__started_at__", ""),
             "finished_at":             _now(),
             "runtime_seconds":         (
-                (datetime.fromisoformat(_now()) - datetime.fromisoformat(context.get("__started_at__", _now()))).total_seconds()
+                (parse_syd(_now()) - parse_syd(context.get("__started_at__", _now()))).total_seconds()
                 if context.get("__started_at__") else 0
             ),
         })

@@ -4,9 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime
 
 from ..core import database
+from ..core.timeutils import now_syd_iso
 from ..research.metrics import compute_metrics
 from .backtest_runner import (
     _PRICE_CACHE,
@@ -28,24 +28,26 @@ _SLIPPAGE   = 0.0005  # 0.05%
 class StrategyDiscoveryPipeline:
     def __init__(
         self,
-        filter_config:   dict | None = None,
-        ranking_weights: dict | None = None,
+        filter_config:    dict | None = None,
+        ranking_weights:  dict | None = None,
     ) -> None:
         self.filter_config   = filter_config
         self.ranking_weights = ranking_weights
+        self._universe_map:  dict[str, list[str]] = UNIVERSES
 
     # ── Public entry point ────────────────────────────────────────────────────
 
     async def run(
         self,
-        run_id:       str,
-        n_strategies: int | None = 100,
-        universes:    list[str] | None = None,
-        templates:    list[str] | None = None,
+        run_id:           str,
+        n_strategies:     int | None = 100,
+        universes:        list[str] | None = None,
+        templates:        list[str] | None = None,
+        universe_symbols: dict[str, list[str]] | None = None,
     ) -> None:
         database.update_sd_run(run_id, status="running", n_generated=0, n_passed=0)
         try:
-            await self._run(run_id, n_strategies, universes, templates)
+            await self._run(run_id, n_strategies, universes, templates, universe_symbols)
         except Exception as exc:
             logger.exception("Pipeline %s failed: %s", run_id, exc)
             database.update_sd_run(run_id, status="failed", error=str(exc))
@@ -54,11 +56,17 @@ class StrategyDiscoveryPipeline:
 
     async def _run(
         self,
-        run_id:       str,
-        n_strategies: int | None,
-        universes:    list[str] | None,
-        templates:    list[str] | None,
+        run_id:           str,
+        n_strategies:     int | None,
+        universes:        list[str] | None,
+        templates:        list[str] | None,
+        universe_symbols: dict[str, list[str]] | None = None,
     ) -> None:
+        # Dynamic universes (e.g. the daily scanner's ranked symbols) are merged
+        # on top of the static UNIVERSES registry for this run only, so callers
+        # can pass e.g. universes=["SCANNER_TOP"] without mutating global state.
+        self._universe_map = {**UNIVERSES, **(universe_symbols or {})}
+
         # 1. Generate candidates
         candidates = generate_candidates(
             n=n_strategies, universes=universes, templates=templates
@@ -69,7 +77,7 @@ class StrategyDiscoveryPipeline:
         # 2. Download all symbol data once
         all_symbols: set[str] = set()
         for c in candidates:
-            all_symbols.update(UNIVERSES.get(c.universe, []))
+            all_symbols.update(self._universe_map.get(c.universe, []))
         logger.info("[pipeline %s] Fetching data for %d symbols", run_id, len(all_symbols))
         await asyncio.to_thread(download_universe_data, list(all_symbols))
 
@@ -112,7 +120,7 @@ class StrategyDiscoveryPipeline:
         database.update_sd_run(
             run_id,
             status="completed",
-            completed_at=datetime.utcnow().isoformat(),
+            completed_at=now_syd_iso(),
             n_passed=n_passed,
         )
         logger.info(
@@ -123,7 +131,7 @@ class StrategyDiscoveryPipeline:
     # ── Single-strategy processing ────────────────────────────────────────────
 
     def _process_one(self, strategy: StrategyDefinition, run_id: str) -> dict | None:
-        symbols = UNIVERSES.get(strategy.universe, [])
+        symbols = self._universe_map.get(strategy.universe, [])
         if not symbols:
             return None
 
@@ -246,7 +254,7 @@ class StrategyDiscoveryPipeline:
             "template":      strategy.template,
             "params":        json.dumps(strategy.params),
             "status":        status,
-            "created_at":    datetime.utcnow().isoformat(),
+            "created_at":    now_syd_iso(),
             # Full-period aggregate metrics
             "total_return":      full_dict.get("total_return"),
             "cagr":              full_dict.get("cagr"),

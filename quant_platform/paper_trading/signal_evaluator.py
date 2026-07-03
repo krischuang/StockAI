@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pandas as pd
 import yfinance as yf
 
+from ..core.timeutils import now_syd, parse_syd
 from ..strategy_discovery.signal_engine import _atr, evaluate_rules
 from ..strategy_discovery.definitions import UNIVERSES
 
@@ -26,14 +27,14 @@ _TODAY = ""  # reset daily
 def _fetch(symbol: str, lookback_days: int = 500) -> pd.DataFrame | None:
     """Download OHLCV for *symbol* and cache it for the current calendar day."""
     global _TODAY
-    today = datetime.utcnow().strftime("%Y-%m-%d")
+    today = now_syd().strftime("%Y-%m-%d")
 
     if symbol in _OHLCV_CACHE:
         df, cached_date = _OHLCV_CACHE[symbol]
         if cached_date == today:
             return df
 
-    start = (datetime.utcnow() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    start = (now_syd() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     try:
         raw = yf.download(symbol, start=start, progress=False, auto_adjust=True)
         if raw is None or raw.empty:
@@ -92,6 +93,16 @@ def evaluate_signals(
 
     universe = candidate.get("universe", "")
     symbols  = UNIVERSES.get(universe, [])
+    if not symbols:
+        # Scanner-sourced dynamic universes (e.g. "SCANNER_TOP*") only exist as an
+        # in-memory symbol map during strategy discovery (pipeline.py) and are never
+        # registered in the static UNIVERSES dict, so they can't be resolved here by
+        # name. Fall back to the concrete symbol list captured on the candidate at
+        # discovery time.
+        passing_stocks = candidate.get("passing_stocks") or []
+        if isinstance(passing_stocks, str):
+            passing_stocks = json.loads(passing_stocks) if passing_stocks else []
+        symbols = passing_stocks
 
     pos_by_symbol: dict[str, dict] = {
         p["symbol"]: p for p in open_positions if p["status"] == "OPEN"
@@ -136,8 +147,8 @@ def evaluate_signals(
 
             if not exit_triggered and pos.get("opened_at"):
                 try:
-                    opened   = datetime.fromisoformat(pos["opened_at"][:10])
-                    held     = (datetime.utcnow() - opened).days
+                    opened   = parse_syd(pos["opened_at"][:10])
+                    held     = (now_syd() - opened).days
                     max_hold = int(pos.get("max_hold_days") or max_hold_days)
                     if held >= max_hold:
                         exit_triggered = True
