@@ -28,6 +28,7 @@ const ALPHA_INTELLIGENCE = [
 const PORTFOLIO_MGMT = [
   { href: '/fund', label: 'Fund Overview', icon: '◉' },
   { href: '/governance', label: 'Governance', icon: '⊟' },
+  { href: '/portfolio-risk', label: 'Portfolio Risk', icon: '⛊' },
 ]
 
 const EXECUTION = [
