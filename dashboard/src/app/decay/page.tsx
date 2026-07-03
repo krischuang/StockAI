@@ -1,8 +1,9 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import { formatSydneyDate, formatSydneyDateTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -102,7 +103,7 @@ function AlphaRow({ alpha, onLifecycle }: { alpha: Alpha; onLifecycle: (id: stri
           {alpha.win_rate != null ? `${(alpha.win_rate * 100).toFixed(1)}%` : '—'}
         </td>
         <td className="px-4 py-3 text-right text-xs text-gray-600">
-          {alpha.generated_at ? new Date(alpha.generated_at).toLocaleDateString() : '—'}
+          {alpha.generated_at ? formatSydneyDate(alpha.generated_at) : '—'}
         </td>
       </tr>
       {open && (
@@ -239,7 +240,7 @@ export default function DecayPage() {
         <div className="space-y-4">
           {decayReport && (
             <div className="bg-gray-900 border border-gray-800/60 rounded-xl p-4 text-xs text-gray-500">
-              {decayReport.run_at ? `Last scan: ${new Date(decayReport.run_at).toLocaleString()} · ` : ''}
+              {decayReport.run_at ? `Last scan: ${formatSydneyDateTime(decayReport.run_at)} · ` : ''}
               {decayReport.signals?.length ?? 0} signal{(decayReport.signals?.length ?? 0) !== 1 ? 's' : ''} detected
               {decayReport.n_checked != null && ` · ${decayReport.n_checked} alphas checked`}
             </div>

@@ -12,6 +12,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { formatSydneyTime, sydneyMinuteBucket } from '@/lib/datetime'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -52,7 +53,7 @@ const INDICATORS: Indicator[] = [
   { key: 'vwap',  label: 'VWAP',   color: '#fb923c', dash: '4 2' },
 ]
 
-const BACKEND = 'http://localhost:8000'
+const BACKEND = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 const LS_KEY  = 'pinned_stocks'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -382,7 +383,7 @@ export default function StocksPage() {
     if (!selectedTick || selectedTick.error) return
     setBars((prev) => {
       if (!prev.length) return prev
-      const minute = new Date().toISOString().slice(0, 16)
+      const minute = sydneyMinuteBucket()
       const last   = prev[prev.length - 1]
       if (last.time === minute) return [...prev.slice(0, -1), { ...last, price: selectedTick.price }]
       return [...prev, { time: minute, price: selectedTick.price }]
@@ -509,7 +510,7 @@ export default function StocksPage() {
                   <span>
                     Updated:{' '}
                     <span className="text-gray-400">
-                      {new Date(selectedTick.timestamp).toLocaleTimeString()}
+                      {formatSydneyTime(selectedTick.timestamp)}
                     </span>
                   </span>
                 </div>

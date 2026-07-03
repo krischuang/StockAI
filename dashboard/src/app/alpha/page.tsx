@@ -1,8 +1,9 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import { formatSydneyTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -219,7 +220,7 @@ export default function AlphaRankingsPage() {
           </button>
           {lastRun && (
             <span className="text-xs text-gray-600">
-              Last run: {new Date(lastRun).toLocaleTimeString()}
+              Last run: {formatSydneyTime(lastRun)}
             </span>
           )}
           {error && <span className="text-xs text-red-400">{error}</span>}

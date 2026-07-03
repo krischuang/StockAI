@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
+import { formatSydneyDateTime } from '@/lib/datetime'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface ScanResult {
   rank: number
@@ -39,7 +40,7 @@ interface Universes {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 const fmtTime = (s: string) => {
-  try { return new Date(s).toLocaleString() } catch { return s }
+  try { return formatSydneyDateTime(s) } catch { return s }
 }
 
 function ScoreBar({ value, color = '#34d399' }: { value: number; color?: string }) {

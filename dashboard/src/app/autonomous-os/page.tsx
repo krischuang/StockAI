@@ -1,8 +1,9 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { formatSydneyDateTime, formatSydneyDateTimeShort } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -146,12 +147,12 @@ function fmtPct(v: number | null | undefined): string {
 }
 function fmtTime(s: string | null | undefined): string {
   if (!s) return '—'
-  try { return new Date(s).toLocaleString() } catch { return s }
+  try { return formatSydneyDateTime(s) } catch { return s }
 }
 function fmtTimeShort(s: string | null | undefined): string {
   if (!s) return '—'
   try {
-    return new Date(s).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    return formatSydneyDateTimeShort(s)
   } catch { return s }
 }
 function elapsed(start: string | null, end: string | null): string {
@@ -1005,7 +1006,7 @@ export default function AutonomousOSPage() {
   const [savingThresholds, setSavingThresholds] = useState(false)
 
   // Legacy run config
-  const [nStrategies, setNStrategies]   = useState(20)
+  const [nStrategies, setNStrategies]   = useState(100)
   const [minOosSharpe, setMinOosSharpe] = useState(0.8)
   const [maxDrawdown, setMaxDrawdown]   = useState(0.20)
   const [maxSuspicion, setMaxSuspicion] = useState(40)

@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useState, useCallback } from 'react'
+import { formatSydneyDate } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface FundSnapshot {
   snapshot_date?: string
@@ -244,7 +245,7 @@ export default function FundPage() {
             </span>
             {overview.allocation.updated_at && (
               <span className="text-gray-500 text-xs">
-                Updated {new Date(overview.allocation.updated_at).toLocaleDateString()}
+                Updated {formatSydneyDate(overview.allocation.updated_at)}
               </span>
             )}
           </div>
@@ -274,7 +275,7 @@ export default function FundPage() {
               {rebalances.map(r => (
                 <tr key={r.id} className="border-b border-gray-700/50 hover:bg-gray-700/30">
                   <td className="py-2 text-gray-300">
-                    {new Date(r.triggered_at).toLocaleDateString()}
+                    {formatSydneyDate(r.triggered_at)}
                   </td>
                   <td className="py-2">
                     <span className="bg-gray-700 text-gray-200 px-2 py-0.5 rounded text-xs">

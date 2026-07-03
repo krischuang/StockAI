@@ -1,8 +1,9 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import { formatSydneyDate, formatSydneyDateTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -169,7 +170,7 @@ export default function RegimePage() {
                     <span className="text-gray-500 capitalize">Method: {current.method?.replace(/_/g, ' ')}</span>
                     <span className="text-gray-600">·</span>
                     <span className="text-gray-600 text-xs">
-                      {current.detected_at ? new Date(current.detected_at).toLocaleString() : '—'}
+                      {current.detected_at ? formatSydneyDateTime(current.detected_at) : '—'}
                     </span>
                   </div>
                 </div>
@@ -303,7 +304,7 @@ export default function RegimePage() {
                 {history.slice(0, 90).map((h, i) => (
                   <div key={i} className="flex items-center gap-3">
                     <div className="text-gray-600 text-xs w-24 shrink-0">
-                      {h.detected_at ? new Date(h.detected_at).toLocaleDateString() : '—'}
+                      {h.detected_at ? formatSydneyDate(h.detected_at) : '—'}
                     </div>
                     <RegimeBadge regime={h.regime} confidence={h.confidence} />
                     <span className="text-gray-600 text-xs capitalize">{h.method?.replace(/_/g, ' ')}</span>

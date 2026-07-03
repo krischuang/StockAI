@@ -1,8 +1,9 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import { formatSydneyDate } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -235,7 +236,7 @@ export default function AlphaFactoryPage() {
                     <td className="px-4 py-3 text-right font-mono text-xs text-gray-300">{pct(a.cagr)}</td>
                     <td className="px-4 py-3 text-right text-xs text-gray-500 capitalize">{a.universe || '—'}</td>
                     <td className="px-4 py-3 text-right text-xs text-gray-600">
-                      {a.generated_at ? new Date(a.generated_at).toLocaleDateString() : '—'}
+                      {a.generated_at ? formatSydneyDate(a.generated_at) : '—'}
                     </td>
                   </tr>
                 ))}

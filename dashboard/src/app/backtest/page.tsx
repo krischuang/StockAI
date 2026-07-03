@@ -14,6 +14,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { todaySydneyISODate, sydneyISODateYearsAgo } from '@/lib/datetime'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -312,9 +313,9 @@ const OVERLAYS: Partial<Record<StrategyId, Overlay[]>> = {
 
 const usd = (v: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(v)
 const pct = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
-const todayISO        = () => new Date().toISOString().split('T')[0]
-const nYearsAgoISO    = (n: number) => { const d = new Date(); d.setFullYear(d.getFullYear() - n); return d.toISOString().split('T')[0] }
-const BACKEND = 'http://localhost:8000'
+const todayISO        = () => todaySydneyISODate()
+const nYearsAgoISO    = (n: number) => sydneyISODateYearsAgo(n)
+const BACKEND = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 

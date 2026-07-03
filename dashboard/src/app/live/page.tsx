@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
+import { formatSydneyTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface LiveStrategy {
   id: string
@@ -54,7 +55,7 @@ function daysSince(dateStr: string | null): string {
 
 function fmtTime(iso: string | null): string {
   if (!iso) return ''
-  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return formatSydneyTime(iso, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
 function StatusDot({ on }: { on: boolean }) {

@@ -9,8 +9,9 @@ import {
   ResponsiveContainer,
   Tooltip,
 } from 'recharts'
+import { formatSydneyTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -279,7 +280,7 @@ export default function PortfolioBuilderPage() {
                 <span>·</span>
                 <span>{allocation.metadata.lookback_days}d lookback</span>
                 <span>·</span>
-                <span>Computed {new Date(allocation.computed_at).toLocaleTimeString()}</span>
+                <span>Computed {formatSydneyTime(allocation.computed_at)}</span>
               </div>
 
               {/* Pie + table */}

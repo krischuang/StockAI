@@ -19,7 +19,7 @@ import {
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 const DEFAULT_COINS = [
   { symbol: 'BTC/USDT', name: 'Bitcoin' },

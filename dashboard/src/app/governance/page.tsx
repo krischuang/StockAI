@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useState, useCallback } from 'react'
+import { formatSydneyDate, formatSydneyDateTime } from '@/lib/datetime'
 
-const API = 'http://localhost:8000'
+const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 interface ApprovalItem {
   item_id: string
@@ -204,7 +205,7 @@ export default function GovernancePage() {
                   </div>
                   <p className="text-gray-500 text-xs">
                     Requested by <span className="text-gray-300">{item.requested_by}</span>
-                    {' · '}{new Date(item.requested_at).toLocaleString()}
+                    {' · '}{formatSydneyDateTime(item.requested_at)}
                   </p>
                   {Object.keys(item.payload ?? {}).length > 0 && (
                     <details className="mt-2">
@@ -264,7 +265,7 @@ export default function GovernancePage() {
                   </td>
                   <td className="p-3 text-gray-400">{item.requested_by}</td>
                   <td className="p-3 text-gray-500">
-                    {new Date(item.requested_at).toLocaleString()}
+                    {formatSydneyDateTime(item.requested_at)}
                   </td>
                   <td className="p-3 text-gray-400">{item.reviewed_by || '—'}</td>
                   <td className="p-3 text-gray-500 truncate max-w-xs">{item.review_notes || '—'}</td>
@@ -320,7 +321,7 @@ export default function GovernancePage() {
                       {lc.pipeline_score != null ? lc.pipeline_score.toFixed(2) : '—'}
                     </td>
                     <td className="p-3 text-gray-500">
-                      {lc.updated_at ? new Date(lc.updated_at).toLocaleDateString() : '—'}
+                      {lc.updated_at ? formatSydneyDate(lc.updated_at) : '—'}
                     </td>
                   </tr>
                 ))}
