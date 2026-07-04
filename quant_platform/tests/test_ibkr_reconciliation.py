@@ -250,7 +250,10 @@ class TestAuthGate:
         assert result["reason"] == "not_authenticated"
         svc.submit.assert_not_called()
 
-    def test_unauthenticated_gateway_blocks_decision_generation(self, db):
+    def test_unauthenticated_gateway_blocks_decision_generation(self, db, monkeypatch):
+        # The market-hours gate runs before the auth gate and reads the wall
+        # clock; pin it open so this test is deterministic outside NYSE hours.
+        monkeypatch.setattr(pipe, "_is_market_hours", lambda cfg=None: True)
         cid = _insert_candidate(db)
         candidate = db.get_strategy_candidate(cid)
         adapter = _mock_adapter(authenticated=False)

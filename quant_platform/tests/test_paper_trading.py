@@ -868,14 +868,23 @@ class TestDeleteAndRunAll:
         resp = self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
         assert resp.status_code == 200
         assert resp.json()["deleted"] is True
+        assert resp.json()["soft_deleted"] is True
 
-    def test_delete_session_removes_from_db(self):
+    def test_delete_session_soft_deletes(self):
+        """Delete hides the session from listings but keeps the row readable."""
         c = _make_candidate()
         sess = _make_session(c["id"])
         self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
-        assert database.get_paper_session(sess["id"]) is None
+        row = database.get_paper_session(sess["id"])
+        assert row is not None
+        assert row["deleted_at"] is not None
+        assert all(s["id"] != sess["id"] for s in database.get_paper_sessions())
+        assert any(
+            s["id"] == sess["id"]
+            for s in database.get_paper_sessions(include_deleted=True)
+        )
 
-    def test_delete_session_cascades_equity_and_signals(self):
+    def test_delete_session_preserves_equity_and_signals(self):
         c = _make_candidate()
         sess = _make_session(c["id"])
         database.save_paper_equity_point({
@@ -891,8 +900,8 @@ class TestDeleteAndRunAll:
             "signal_strength": 1.0, "created_at": "2024-06-01T00:00:00",
         })
         self._client.delete(f"/api/paper-trading/sessions/{sess['id']}")
-        assert database.get_paper_equity_by_date(sess["id"], "2024-06-01") is None
-        assert database.get_paper_signals(sess["id"]) == []
+        assert database.get_paper_equity_by_date(sess["id"], "2024-06-01") is not None
+        assert len(database.get_paper_signals(sess["id"])) == 1
 
     def test_delete_session_not_found(self):
         resp = self._client.delete("/api/paper-trading/sessions/nonexistent-id")
@@ -924,3 +933,211 @@ class TestDeleteAndRunAll:
         assert "errors"  in body
         assert "total"   in body
         assert body["total"] >= 1
+
+
+# ── 9. Paper-history immutability ─────────────────────────────────────────────
+
+class TestPaperHistoryImmutability:
+    """Sessions referenced by promotion/audit records must never be deletable,
+    and deletion never destroys trade/order/equity evidence."""
+
+    @pytest.fixture(autouse=True)
+    def client(self):
+        from fastapi.testclient import TestClient
+        from quant_platform.api.main import app
+        self._client = TestClient(app)
+
+    def _delete(self, session_id):
+        return self._client.delete(f"/api/paper-trading/sessions/{session_id}")
+
+    @staticmethod
+    def _seed_history(session_id, candidate_id):
+        database.save_paper_trade({
+            "id": str(uuid.uuid4()), "session_id": session_id, "symbol": "AAPL",
+            "side": "SELL", "quantity": 10, "entry_price": 100.0, "exit_price": 110.0,
+            "entry_time": "2024-06-01T00:00:00", "exit_time": "2024-06-05T00:00:00",
+            "gross_pnl": 100.0, "net_pnl": 95.0, "fee": 5.0, "slippage": 0.0,
+            "return_pct": 0.1, "holding_days": 4, "exit_reason": "signal",
+            "created_at": "2024-06-05T00:00:00",
+        })
+        database.save_paper_order({
+            "id": str(uuid.uuid4()), "session_id": session_id, "symbol": "AAPL",
+            "side": "BUY", "order_type": "MARKET", "quantity": 10,
+            "requested_price": 100.0, "filled_price": 100.1, "status": "FILLED",
+            "simulated_fee": 1.0, "simulated_slippage": 0.1,
+            "created_at": "2024-06-01T00:00:00", "filled_at": "2024-06-01T00:00:00",
+        })
+        database.save_paper_equity_point({
+            "id": str(uuid.uuid4()), "session_id": session_id, "date": "2024-06-01",
+            "equity": 100_095.0, "cash": 99_000.0,
+            "realized_pnl": 95.0, "unrealized_pnl": 0.0, "drawdown": 0.0,
+            "created_at": "2024-06-01T00:00:00",
+        })
+
+    def _assert_blocked(self, session_id):
+        resp = self._delete(session_id)
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert detail["error"] == "deletion_blocked"
+        assert detail["references"], "409 must include a nonempty reference breakdown"
+        assert "immutable" in detail["message"]
+        assert "Referenced by" in detail["message"]
+        # Session must survive untouched
+        row = database.get_paper_session(session_id)
+        assert row is not None and row["deleted_at"] is None
+        return detail
+
+    # ── Referenced sessions cannot be deleted ─────────────────────────────────
+
+    def test_blocked_by_autonomous_recommendation(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_autonomous_recommendation({
+            "recommendation_type": "promote_to_shadow", "candidate_id": c["id"],
+            "session_id": sess["id"], "title": "Paper gate passed",
+            "reason": "sharpe=2.0",
+        })
+        detail = self._assert_blocked(sess["id"])
+        assert detail["references"].get("autonomous recommendations") == 1
+
+    def test_blocked_by_gate_pass_decision(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_candidate_event({
+            "candidate_id": c["id"], "event_type": "PAPER_GATE_PASSED",
+            "reason": "Paper performance gate passed",
+            "metadata": {"paper_sharpe": 2.0},  # no session id — candidate-level decision
+        })
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_gate_fail_decision(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_candidate_event({
+            "candidate_id": c["id"], "event_type": "PAPER_GATE_FAILED",
+            "reason": "paper_sharpe 0.1 < min 0.5", "metadata": {},
+        })
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_event_metadata_session_id(self):
+        """Any pipeline event embedding the session id blocks deletion,
+        even if its event type is not a recognised audit prefix."""
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_candidate_event({
+            "candidate_id": c["id"], "event_type": "DUPLICATE_SKIPPED",
+            "reason": "already had a session", "metadata": {"session_id": sess["id"]},
+        })
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_autonomous_job_step_result(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        job_id  = database.create_autonomous_job()
+        step_id = database.create_autonomous_job_step(job_id, "paper_session_creation", 5)
+        database.update_autonomous_job_step(
+            step_id, result=json.dumps({"created": [{"session_id": sess["id"]}]})
+        )
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_live_readiness_stage(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_readiness_stage(c["id"], "paper_trading_minimum", "PASSED", 1.0,
+                                      {"paper_trading_days": 35})
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_readiness_report(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_readiness_report(str(uuid.uuid4()), c["id"], "READY", 0.9,
+                                       {}, [], False)
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_profitability_validation(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_profitability_validation({
+            "strategy_id": c["id"], "trading_date": "2026-07-03", "passed": True,
+        })
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_shadow_session_promotion(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.create_shadow_session(
+            session_id=str(uuid.uuid4()), strategy_id=c["id"],
+            strategy_name=c["name"], universe=["AAPL"], starting_capital=100_000.0,
+        )
+        self._assert_blocked(sess["id"])
+
+    def test_blocked_by_lifecycle_transition(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.log_lifecycle_transition(c["id"], "paper", "shadow", "gate passed")
+        self._assert_blocked(sess["id"])
+
+    # ── Evidence is preserved for referenced sessions ─────────────────────────
+
+    def test_referenced_session_history_intact_after_blocked_delete(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        self._seed_history(sess["id"], c["id"])
+        database.save_candidate_event({
+            "candidate_id": c["id"], "event_type": "PAPER_GATE_PASSED",
+            "reason": "gate", "metadata": {},
+        })
+        self._assert_blocked(sess["id"])
+        assert len(database.get_paper_trades(sess["id"])) == 1
+        assert len(database.get_paper_orders(sess["id"])) == 1
+        assert len(database.get_paper_equity_curve(sess["id"])) == 1
+
+    def test_hard_delete_helper_refuses_referenced_session(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        database.save_candidate_event({
+            "candidate_id": c["id"], "event_type": "PROMOTED_TO_PAPER",
+            "reason": "auto-promoted", "metadata": {"session_id": sess["id"]},
+        })
+        with pytest.raises(ValueError, match="Refusing hard delete"):
+            database.delete_paper_session(sess["id"])
+        assert database.get_paper_session(sess["id"]) is not None
+
+    # ── Unreferenced manual/demo sessions are soft-deletable ──────────────────
+
+    def test_unreferenced_session_soft_deleted_history_preserved(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        self._seed_history(sess["id"], c["id"])
+        resp = self._delete(sess["id"])
+        assert resp.status_code == 200
+        assert resp.json()["soft_deleted"] is True
+        # Hidden from listings, stats, and candidate idempotency lookups …
+        assert all(s["id"] != sess["id"] for s in database.get_paper_sessions())
+        assert database.get_paper_sessions_for_candidate(c["id"]) == []
+        assert database.get_paper_stats()["total_sessions"] == 0
+        # … but the row and its full history remain.
+        row = database.get_paper_session(sess["id"])
+        assert row["deleted_at"] is not None
+        assert len(database.get_paper_trades(sess["id"])) == 1
+        assert len(database.get_paper_orders(sess["id"])) == 1
+        assert len(database.get_paper_equity_curve(sess["id"])) == 1
+
+    def test_delete_is_idempotent(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        assert self._delete(sess["id"]).status_code == 200
+        resp = self._delete(sess["id"])
+        assert resp.status_code == 200
+        assert resp.json()["already_deleted"] is True
+
+    def test_deleted_session_rejects_run_step(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        self._delete(sess["id"])
+        resp = self._client.post(f"/api/paper-trading/sessions/{sess['id']}/run-step")
+        assert resp.status_code == 410
+
+    def test_deleted_session_rejects_status_update(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        self._delete(sess["id"])
+        resp = self._client.put(
+            f"/api/paper-trading/sessions/{sess['id']}/status",
+            json={"status": "PAUSED"},
+        )
+        assert resp.status_code == 410
+
+    def test_list_endpoint_include_deleted_flag(self):
+        c = _make_candidate(); sess = _make_session(c["id"])
+        self._delete(sess["id"])
+        visible = self._client.get("/api/paper-trading/sessions").json()
+        assert all(s["id"] != sess["id"] for s in visible)
+        with_deleted = self._client.get(
+            "/api/paper-trading/sessions", params={"include_deleted": "true"}
+        ).json()
+        assert any(s["id"] == sess["id"] for s in with_deleted)
