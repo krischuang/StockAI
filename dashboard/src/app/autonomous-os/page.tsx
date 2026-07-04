@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, Fragment } from 'react'
 import { formatSydneyDateTime, formatSydneyDateTimeShort } from '@/lib/datetime'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
@@ -49,6 +49,32 @@ interface Report {
   status?: string
   summary: Record<string, unknown> | null
   error_log: string[]
+  gate_failure_breakdown?: GateFailureEntry[] | null
+  gate_failure_summary?: GateFailureCategory[] | null
+}
+
+interface GateFailureCheck {
+  metric: string
+  label: string
+  value: unknown
+  threshold: unknown
+  comparator: string
+  reason: string
+  suggested_action: string
+}
+
+interface GateFailureEntry {
+  strategy_name: string
+  strategy_id: string
+  stage: string
+  reason: string
+  checks: GateFailureCheck[]
+  suggested_action: string
+}
+
+interface GateFailureCategory {
+  category: string
+  count: number
 }
 
 interface Recommendation {
@@ -532,6 +558,7 @@ function ReportCard({ report }: { report: Report }) {
           </div>
         ))}
       </div>
+      <GateFailureBreakdown report={report} />
       {summary && (
         <div className="mt-4 pt-3 border-t border-gray-800">
           <div className="text-gray-600 text-xs uppercase tracking-widest mb-2">Summary Details</div>
@@ -545,6 +572,108 @@ function ReportCard({ report }: { report: Report }) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+// ── Gate failure breakdown ───────────────────────────────────────────────────────
+//
+// Answers "why wasn't X promoted?" directly in the report — per-strategy stage,
+// exact reason, metric vs. threshold, and a suggested next step — plus an
+// aggregated count of failure reasons, so nobody needs to inspect backend logs
+// or query the DB to understand a rejection.
+
+function GateFailureBreakdown({ report }: { report: Report }) {
+  const breakdown = report.gate_failure_breakdown ?? []
+  const failureSummary = report.gate_failure_summary ?? []
+  const [expandedKey, setExpandedKey] = useState<string | null>(null)
+
+  if (breakdown.length === 0) return null
+
+  return (
+    <div className="mt-4 pt-3 border-t border-gray-800">
+      <div className="text-gray-600 text-xs uppercase tracking-widest mb-2">
+        Gate Failure Breakdown — {breakdown.length} strateg{breakdown.length === 1 ? 'y' : 'ies'} rejected before shadow
+      </div>
+
+      {failureSummary.length > 0 && (
+        <div className="flex flex-wrap gap-2 mb-3">
+          {failureSummary.map((s, i) => (
+            <div
+              key={i}
+              className="text-xs bg-amber-950/30 border border-amber-900/40 rounded px-2 py-1 text-gray-300"
+            >
+              <span className="text-amber-400 font-mono font-bold">{s.count}</span> failed — {s.category}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="text-gray-600 text-left border-b border-gray-800">
+              <th className="py-1 pr-3 font-normal">Strategy</th>
+              <th className="py-1 pr-3 font-normal">Stage</th>
+              <th className="py-1 pr-3 font-normal">Reason</th>
+              <th className="py-1 pr-3 font-normal">Suggested Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {breakdown.map((entry, i) => {
+              const rowKey = `${entry.strategy_id}-${i}`
+              const expanded = expandedKey === rowKey
+              const hasChecks = entry.checks && entry.checks.length > 0
+              return (
+                <Fragment key={rowKey}>
+                  <tr
+                    className={`border-b border-gray-800/60 ${hasChecks ? 'cursor-pointer hover:bg-gray-800/30' : ''}`}
+                    onClick={() => hasChecks && setExpandedKey(expanded ? null : rowKey)}
+                  >
+                    <td className="py-1.5 pr-3 text-gray-300 whitespace-nowrap">
+                      {hasChecks && <span className="text-gray-600 mr-1">{expanded ? '▾' : '▸'}</span>}
+                      {entry.strategy_name}
+                    </td>
+                    <td className="py-1.5 pr-3 text-gray-400 whitespace-nowrap">{entry.stage}</td>
+                    <td className="py-1.5 pr-3 text-gray-500 max-w-sm truncate" title={entry.reason}>{entry.reason}</td>
+                    <td className="py-1.5 pr-3 text-gray-500 max-w-sm truncate" title={entry.suggested_action}>
+                      {entry.suggested_action}
+                    </td>
+                  </tr>
+                  {expanded && hasChecks && (
+                    <tr className="bg-gray-950/60">
+                      <td colSpan={4} className="py-2 px-3">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="text-gray-600 text-left">
+                              <th className="py-1 pr-3 font-normal">Metric</th>
+                              <th className="py-1 pr-3 font-normal">Value</th>
+                              <th className="py-1 pr-3 font-normal">Threshold</th>
+                              <th className="py-1 pr-3 font-normal">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {entry.checks.map((c, ci) => (
+                              <tr key={ci}>
+                                <td className="py-1 pr-3 text-gray-300 whitespace-nowrap">{c.label}</td>
+                                <td className="py-1 pr-3 font-mono text-red-400 whitespace-nowrap">{String(c.value)}</td>
+                                <td className="py-1 pr-3 font-mono text-gray-500 whitespace-nowrap">
+                                  {c.comparator} {String(c.threshold)}
+                                </td>
+                                <td className="py-1 pr-3 text-gray-500">{c.suggested_action}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
