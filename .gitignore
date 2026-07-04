@@ -47,3 +47,6 @@ dashboard/tsconfig.tsbuildinfo
 dashboard/next-env.d.ts
 # pnpm virtual store (local, not committed)
 .pnpm-store/
+
+# Local scripts
+update-sg-ip.sh
