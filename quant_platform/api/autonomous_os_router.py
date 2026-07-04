@@ -150,6 +150,45 @@ def _report_to_markdown(report: dict) -> str:
     for k, v in summary.items():
         lines.append(f"| {k.replace('_', ' ').title()} | {v} |")
 
+    def _load_list(field: str) -> list:
+        raw = report.get(field)
+        if not raw:
+            return []
+        try:
+            return json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return []
+
+    gate_failure_summary   = _load_list("gate_failure_summary")
+    gate_failure_breakdown = _load_list("gate_failure_breakdown")
+
+    if gate_failure_summary or gate_failure_breakdown:
+        lines.append(f"")
+        lines.append(f"## Gate Failure Breakdown")
+        lines.append(f"")
+        lines.append(
+            f"Every strategy filtered out before reaching shadow mode this run "
+            f"({len(gate_failure_breakdown)} total), and why."
+        )
+        lines.append(f"")
+
+        if gate_failure_summary:
+            lines.append(f"**Failure summary:**")
+            lines.append(f"")
+            for s in gate_failure_summary:
+                lines.append(f"- {s.get('count')} failed because **{s.get('category')}**")
+            lines.append(f"")
+
+        if gate_failure_breakdown:
+            lines.append(f"| Strategy | Stage | Reason | Suggested Action |")
+            lines.append(f"|----------|-------|--------|-------------------|")
+            for entry in gate_failure_breakdown:
+                name   = entry.get("strategy_name", "?")
+                stage  = entry.get("stage", "?")
+                reason = (entry.get("reason") or "").replace("|", "\\|")
+                action = (entry.get("suggested_action") or "").replace("|", "\\|")
+                lines.append(f"| {name} | {stage} | {reason} | {action} |")
+
     lines.append(f"")
     lines.append(f"## Pipeline Steps")
     lines.append(f"")
