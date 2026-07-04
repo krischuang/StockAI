@@ -122,8 +122,13 @@ def compute_ranking_score(
 
 # ── Monte Carlo (lightweight for batch use) ───────────────────────────────────
 
-def _monte_carlo_ruin(equity_curve: list[float], n_sims: int = 2000) -> float:
-    """Bootstrap ruin probability — fast version for batch validation."""
+def _monte_carlo_ruin(equity_curve: list[float], n_sims: int = 2000, seed: int = 42) -> float:
+    """Bootstrap ruin probability — fast version for batch validation.
+
+    Seeded so identical equity curves always yield the same ruin probability
+    (same pattern as research/monte_carlo.py) — mc_ruin feeds ranking_score
+    and the high-ruin warning, which must be reproducible across reruns.
+    """
     if len(equity_curve) < 20:
         return 1.0
     rets = np.diff(equity_curve) / np.array(equity_curve[:-1])
@@ -131,9 +136,10 @@ def _monte_carlo_ruin(equity_curve: list[float], n_sims: int = 2000) -> float:
     if len(rets) < 10:
         return 1.0
     n = len(rets)
+    rng = np.random.default_rng(seed)
     ruin = 0
     for _ in range(n_sims):
-        idx = np.random.randint(0, n, size=n)
+        idx = rng.integers(0, n, size=n)
         path = np.cumprod(1 + rets[idx])
         if path.min() < 0.5:     # 50% loss = "ruin"
             ruin += 1

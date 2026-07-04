@@ -49,6 +49,11 @@ SOURCE_NONE = "NONE"
 DEFAULT_STARTING_CAPITAL = 100_000.0
 DEFAULT_MIN_TRADES = 5
 
+# Anchor for synthetic fallback dates when no trade exit date parses.
+# Must be fixed (never wall-clock) so after-cost Sharpe is reproducible
+# across reruns of identical inputs.
+FALLBACK_DATE_ANCHOR = pd.Timestamp("2020-01-01")
+
 
 # ── Normalized trade shape (source-agnostic) ────────────────────────────────
 
@@ -388,7 +393,7 @@ def _build_result(
     dates = pd.Series(pd.to_datetime([t.exit_date for t in ordered], errors="coerce"))
     dates = dates.ffill().bfill()
     if dates.isna().any():
-        dates = pd.Series(pd.date_range(end=pd.Timestamp.utcnow(), periods=len(ordered)))
+        dates = pd.Series(pd.date_range(end=FALLBACK_DATE_ANCHOR, periods=len(ordered)))
     dates = pd.DatetimeIndex(dates)
 
     net_pnls = []

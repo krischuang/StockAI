@@ -318,7 +318,10 @@ class WalkForwardClusterValidator:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _mc_ruin_fast(equity_curve: list[float], n_sims: int = 500) -> float:
+def _mc_ruin_fast(equity_curve: list[float], n_sims: int = 500, seed: int = 42) -> float:
+    # Seeded so identical equity curves always yield the same ruin probability
+    # (same pattern as research/monte_carlo.py) — mean ruin drives the
+    # robustness score and the rejection reason, which must be reproducible.
     if len(equity_curve) < 10:
         return 1.0
     rets = np.diff(equity_curve) / np.array(equity_curve[:-1])
@@ -326,8 +329,9 @@ def _mc_ruin_fast(equity_curve: list[float], n_sims: int = 500) -> float:
     if len(rets) < 5:
         return 1.0
     n = len(rets)
+    rng = np.random.default_rng(seed)
     ruin = sum(
         1 for _ in range(n_sims)
-        if np.cumprod(1 + rets[np.random.randint(0, n, size=n)]).min() < 0.5
+        if np.cumprod(1 + rets[rng.integers(0, n, size=n)]).min() < 0.5
     )
     return ruin / n_sims
