@@ -34,6 +34,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_sd_v4(conn)
         _upgrade_schema_pt(conn)
         _upgrade_schema_pt_v1(conn)
+        _upgrade_schema_pt_v2(conn)
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
         _upgrade_schema_autonomous_os_v3(conn)
@@ -3342,6 +3343,16 @@ def _upgrade_schema_pt_v1(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "paper_trading_sessions", "last_error", "TEXT NOT NULL DEFAULT ''")
 
 
+def _upgrade_schema_pt_v2(conn: sqlite3.Connection) -> None:
+    """Paper-history immutability — soft-delete markers on paper_trading_sessions.
+
+    Additive only: existing rows read deleted_at=NULL, meaning live. The API
+    never hard-deletes sessions; see soft_delete_paper_session().
+    """
+    _add_column_if_missing(conn, "paper_trading_sessions", "deleted_at",     "TEXT")
+    _add_column_if_missing(conn, "paper_trading_sessions", "deleted_reason", "TEXT")
+
+
 # ── Accounts ──────────────────────────────────────────────────────────────────
 
 def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: str = "USD") -> dict:
@@ -3379,10 +3390,13 @@ def create_paper_session(
     return get_paper_session(sess_id)  # type: ignore[return-value]
 
 
-def get_paper_sessions(status: str | None = None, limit: int = 50) -> list[dict]:
+def get_paper_sessions(status: str | None = None, limit: int = 50,
+                       include_deleted: bool = False) -> list[dict]:
     conditions, params = [], []
     if status:
         conditions.append("s.status=?"); params.append(status)
+    if not include_deleted:
+        conditions.append("s.deleted_at IS NULL")
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     with _connect() as conn:
         rows = conn.execute(
@@ -3561,8 +3575,103 @@ def update_paper_equity_drawdown(point_id: str, drawdown: float) -> None:
         )
 
 
+# ── Paper-history immutability ────────────────────────────────────────────────
+
+# Candidate-event types that record a decision derived from paper trading
+# evidence. Any such event freezes ALL of the candidate's sessions: gate,
+# readiness, and profitability records store only the strategy/candidate id
+# and were computed from whichever session was newest at evaluation time, so
+# per-session attribution is impossible and the check must be conservative.
+_AUDIT_EVENT_PREFIXES = (
+    "PAPER_GATE_",
+    "PROMOTED_TO_",
+    "PROFITABILITY_",
+    "LIVE_READ",
+    "IBKR_PAPER_",
+    "SHADOW_",
+)
+
+
+def get_paper_session_references(session_id: str) -> dict[str, int]:
+    """Count promotion/audit records that reference a paper session.
+
+    Returns only nonzero counts, keyed by a human-readable source label.
+    A session with any reference is part of the promotion-decision evidence
+    trail and must never be deleted.
+    """
+    session = get_paper_session(session_id)
+    if not session:
+        return {}
+    candidate_id = session["strategy_candidate_id"]
+    like_id      = f"%{session_id}%"
+    event_clause = " OR ".join("event_type LIKE ?" for _ in _AUDIT_EVENT_PREFIXES)
+    event_params = tuple(f"{p}%" for p in _AUDIT_EVENT_PREFIXES)
+
+    with _connect() as conn:
+        def _count(sql: str, params: tuple) -> int:
+            return int(conn.execute(sql, params).fetchone()[0])
+
+        refs = {
+            "autonomous recommendations": _count(
+                "SELECT COUNT(*) FROM autonomous_recommendations WHERE session_id=?",
+                (session_id,)),
+            "autonomous candidate events (session id in metadata)": _count(
+                "SELECT COUNT(*) FROM autonomous_candidate_events WHERE metadata_json LIKE ?",
+                (like_id,)),
+            "autonomous job steps (session id in result)": _count(
+                "SELECT COUNT(*) FROM autonomous_job_steps WHERE result LIKE ?",
+                (like_id,)),
+            "gate/promotion decisions for candidate": _count(
+                f"SELECT COUNT(*) FROM autonomous_candidate_events "
+                f"WHERE candidate_id=? AND ({event_clause})",
+                (candidate_id, *event_params)),
+            "live-readiness stage evaluations for candidate": _count(
+                "SELECT COUNT(*) FROM live_readiness_stages WHERE strategy_id=?",
+                (candidate_id,)),
+            "readiness reports for candidate": _count(
+                "SELECT COUNT(*) FROM readiness_reports WHERE strategy_id=?",
+                (candidate_id,)),
+            "profitability validations for candidate": _count(
+                "SELECT COUNT(*) FROM profitability_validations WHERE strategy_id=?",
+                (candidate_id,)),
+            "shadow sessions for candidate": _count(
+                "SELECT COUNT(*) FROM shadow_sessions WHERE strategy_id=?",
+                (candidate_id,)),
+            "lifecycle transitions for candidate": _count(
+                "SELECT COUNT(*) FROM lifecycle_transitions WHERE strategy_id=?",
+                (candidate_id,)),
+        }
+    return {label: n for label, n in refs.items() if n > 0}
+
+
+def soft_delete_paper_session(session_id: str, reason: str = "") -> None:
+    """Mark a session deleted without touching its signals/orders/trades/equity.
+
+    Soft-deleted sessions disappear from listings, stats, and idempotency
+    checks but remain readable by id so history stays inspectable.
+    """
+    now = now_syd_iso()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE paper_trading_sessions SET deleted_at=?, deleted_reason=?, updated_at=? "
+            "WHERE id=? AND deleted_at IS NULL",
+            (now, reason or None, now, session_id),
+        )
+
+
 def delete_paper_session(session_id: str) -> None:
-    """Delete a session and all its associated rows (signals, orders, positions, trades, equity)."""
+    """HARD-delete a session and all its rows (signals, orders, positions, trades, equity).
+
+    Maintenance-only escape hatch — no longer reachable from the API, which
+    soft-deletes instead. Refuses to run while the session is referenced by
+    any promotion/audit record.
+    """
+    refs = get_paper_session_references(session_id)
+    if refs:
+        raise ValueError(
+            f"Refusing hard delete: paper session {session_id} is referenced by "
+            f"promotion/audit records: {refs}"
+        )
     with _connect() as conn:
         for table in (
             "paper_trading_equity_curve",
@@ -3588,18 +3697,22 @@ def get_paper_stats() -> dict:
                 SUM(unrealized_pnl)                                AS total_unrealized_pnl,
                 AVG(total_return)                                  AS avg_total_return
             FROM paper_trading_sessions
+            WHERE deleted_at IS NULL
         """).fetchone()
 
         best = conn.execute(
-            "SELECT * FROM paper_trading_sessions ORDER BY total_return DESC LIMIT 1"
+            "SELECT * FROM paper_trading_sessions WHERE deleted_at IS NULL "
+            "ORDER BY total_return DESC LIMIT 1"
         ).fetchone()
 
         worst = conn.execute(
-            "SELECT * FROM paper_trading_sessions ORDER BY total_return ASC LIMIT 1"
+            "SELECT * FROM paper_trading_sessions WHERE deleted_at IS NULL "
+            "ORDER BY total_return ASC LIMIT 1"
         ).fetchone()
 
         recent = conn.execute(
-            "SELECT * FROM paper_trading_sessions ORDER BY started_at DESC LIMIT 5"
+            "SELECT * FROM paper_trading_sessions WHERE deleted_at IS NULL "
+            "ORDER BY started_at DESC LIMIT 5"
         ).fetchall()
 
     return {
@@ -4926,12 +5039,19 @@ def get_threshold_history(limit: int = 20) -> list[dict]:
 
 # ── Idempotency helpers ───────────────────────────────────────────────────────
 
-def get_paper_sessions_for_candidate(candidate_id: str) -> list[dict]:
-    """Return ALL sessions (any status) for a candidate (for idempotency checks)."""
+def get_paper_sessions_for_candidate(candidate_id: str,
+                                     include_deleted: bool = False) -> list[dict]:
+    """Return ALL sessions (any status) for a candidate (for idempotency checks).
+
+    Soft-deleted sessions are excluded by default: a deleted (necessarily
+    unreferenced) demo session should neither block pipeline re-creation nor
+    feed readiness/profitability metrics.
+    """
+    deleted_clause = "" if include_deleted else "AND deleted_at IS NULL "
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM paper_trading_sessions WHERE strategy_candidate_id=? "
-            "ORDER BY started_at DESC",
+            f"{deleted_clause}ORDER BY started_at DESC",
             (candidate_id,),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]

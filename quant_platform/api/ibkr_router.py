@@ -45,6 +45,7 @@ from ..execution.brokers.ibkr import (
     IBKRAuthError,
     IBKRClientError,
     IBKRPaperBroker,
+    ibkr_paper_trading_enabled,
     load_secrets,
 )
 from ..execution.brokers.base import OrderSide, OrderStatus, OrderType
@@ -254,9 +255,16 @@ def place_order(req: PlaceOrderRequest):
       - TransactionCostEngine (cost breakdown attached to fills)
       - IBKRPaperBrokerAdapter → IBKRPaperBroker (actual gateway submission)
 
+    Returns 403 if IBKR order submission is disabled (IBKR_PAPER_TRADING_ENABLED).
     Returns 422 if the order is rejected by the safety layer.
     Returns 502 if the IBKR gateway rejects the order.
     """
+    if not ibkr_paper_trading_enabled():
+        raise HTTPException(
+            403,
+            "IBKR order submission is disabled — set IBKR_PAPER_TRADING_ENABLED=true "
+            "in the deployment environment to allow paper orders.",
+        )
     adapter = _get_adapter()
     svc = _get_service()
 
@@ -352,6 +360,8 @@ def search_contracts(symbol: str, name: bool = False):
         results = adapter.search_contracts(symbol, name=name)
     except IBKRAuthError as exc:
         raise HTTPException(401, str(exc))
+    except NotImplementedError as exc:
+        raise HTTPException(501, str(exc))
     except IBKRClientError as exc:
         raise HTTPException(502, str(exc))
     return {"symbol": symbol, "contracts": results}
@@ -375,6 +385,12 @@ def place_paper_test_order(req: PaperTestOrderRequest):
       Final order result:
         [{"orderId": 12345, "orderStatus": "PreSubmitted", "order_id": "12345"}]
     """
+    if not ibkr_paper_trading_enabled():
+        raise HTTPException(
+            403,
+            "IBKR order submission is disabled — set IBKR_PAPER_TRADING_ENABLED=true "
+            "in the deployment environment to allow paper orders.",
+        )
     adapter = _get_adapter()
     account_id = adapter.account_id
 
@@ -409,6 +425,10 @@ def place_paper_test_order(req: PaperTestOrderRequest):
         raw_response = adapter.place_order_raw([order_body])
     except IBKRAuthError as exc:
         raise HTTPException(401, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except NotImplementedError as exc:
+        raise HTTPException(501, str(exc))
     except IBKRClientError as exc:
         raise HTTPException(502, str(exc))
 
@@ -430,6 +450,8 @@ def confirm_reply(reply_id: str):
         raw_response = adapter.confirm_order_reply(reply_id)
     except IBKRAuthError as exc:
         raise HTTPException(401, str(exc))
+    except NotImplementedError as exc:
+        raise HTTPException(501, str(exc))
     except IBKRClientError as exc:
         raise HTTPException(502, str(exc))
 

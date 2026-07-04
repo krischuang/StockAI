@@ -129,9 +129,12 @@ async def create_session(req: CreateSessionRequest):
 
 
 @router.get("/sessions")
-def list_sessions(status: str | None = None, limit: int = 50):
-    """List paper trading sessions, optionally filtered by status."""
-    return database.get_paper_sessions(status=status, limit=limit)
+def list_sessions(status: str | None = None, limit: int = 50, include_deleted: bool = False):
+    """List paper trading sessions, optionally filtered by status.
+
+    Soft-deleted sessions are hidden unless include_deleted=true.
+    """
+    return database.get_paper_sessions(status=status, limit=limit, include_deleted=include_deleted)
 
 
 @router.get("/sessions/{session_id}")
@@ -146,6 +149,8 @@ def update_session_status(session_id: str, req: StatusUpdateRequest):
     session = database.get_paper_session(session_id)
     if not session:
         raise HTTPException(404, "Session not found")
+    if session.get("deleted_at"):
+        raise HTTPException(410, "Session was deleted — status can no longer change")
 
     current = session["status"]
     allowed = VALID_TRANSITIONS.get(current, [])
@@ -170,6 +175,8 @@ async def run_session_step(session_id: str):
     session = database.get_paper_session(session_id)
     if not session:
         raise HTTPException(404, "Session not found")
+    if session.get("deleted_at"):
+        raise HTTPException(410, "Session was deleted — steps can no longer run")
     if session["status"] != SessionStatus.ACTIVE.value:
         raise HTTPException(400, f"Session is {session['status']!r} — must be ACTIVE")
     try:
@@ -233,12 +240,44 @@ async def run_all_sessions():
 
 @router.delete("/sessions/{session_id}")
 def delete_session(session_id: str):
-    """Delete a session and all its signals, orders, positions, trades, and equity data."""
+    """Soft-delete an unreferenced session (hide it from listings and stats).
+
+    Paper trading history that supports promotion decisions is immutable:
+    deletion is refused (409) when the session is referenced by gate
+    decisions, live-readiness evaluations, profitability validations,
+    autonomous pipeline records, or any other promotion/audit record.
+    Signals, orders, positions, trades, and equity rows are never removed.
+    """
     session = database.get_paper_session(session_id)
     if not session:
         raise HTTPException(404, "Session not found")
-    database.delete_paper_session(session_id)
-    return {"session_id": session_id, "deleted": True}
+    if session.get("deleted_at"):
+        return {"session_id": session_id, "deleted": True, "already_deleted": True}
+
+    references = database.get_paper_session_references(session_id)
+    if references:
+        breakdown = "; ".join(f"{label}: {n}" for label, n in references.items())
+        raise HTTPException(409, detail={
+            "error":      "deletion_blocked",
+            "session_id": session_id,
+            "references": references,
+            "message": (
+                "Session cannot be deleted: it is evidence in the strategy "
+                "promotion/audit trail and paper history is immutable. "
+                f"Referenced by — {breakdown}."
+            ),
+        })
+
+    database.soft_delete_paper_session(session_id, reason="deleted via API")
+    return {
+        "session_id":   session_id,
+        "deleted":      True,
+        "soft_deleted": True,
+        "message": (
+            "Session hidden from listings and stats; its trade, order, and "
+            "equity history is preserved."
+        ),
+    }
 
 
 @router.get("/stats")

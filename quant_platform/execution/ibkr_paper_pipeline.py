@@ -49,6 +49,7 @@ from ..strategy_discovery.definitions import UNIVERSES, StrategyStatus
 from ..paper_trading.signal_evaluator import evaluate_signals
 from .adapters import ExecutionService, IBKRPaperBrokerAdapter
 from .brokers.base import OrderStatus
+from .brokers.ibkr import ibkr_paper_trading_enabled
 from .position_sizing import size_target_position
 from .safety import SafetyConfig, kill_switch_active
 
@@ -345,6 +346,18 @@ def submit_decision(
     if kill_switch_active():
         database.update_ibkr_paper_decision(decision["id"], status="rejected_kill_switch", reason="kill switch active")
         return {"submitted": False, "reason": "kill_switch_active"}
+
+    if not ibkr_paper_trading_enabled():
+        # Master switch: analysis/sync keep running, but no order may leave.
+        database.update_ibkr_paper_decision(
+            decision["id"], status="rejected_trading_disabled",
+            reason="IBKR_PAPER_TRADING_ENABLED is not 'true'",
+        )
+        logger.warning(
+            "[ibkr_paper] order submission disabled (IBKR_PAPER_TRADING_ENABLED != true) — "
+            "decision %s for %s %s not sent", decision["id"], strategy_id, symbol,
+        )
+        return {"submitted": False, "reason": "trading_disabled"}
 
     try:
         health = adapter.health()

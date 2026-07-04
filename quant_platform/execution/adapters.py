@@ -40,7 +40,13 @@ from .brokers.base import (
 )
 from .brokers.paper import PaperBroker
 from .brokers.shadow import ShadowBroker
-from .brokers.ibkr import IBKRPaperBroker, IBKRSecrets
+from .brokers.ibkr import (
+    IBKRPaperBroker,
+    IBKRSecrets,
+    IBKRTwsPaperBroker,
+    ibkr_paper_trading_enabled,
+    load_secrets,
+)
 from .costs import CostBreakdown, CostConfig, TransactionCostEngine
 from .modes import TradingMode
 from .safety import OrderContext, SafetyConfig, SafetyGuardrails, SafetyResult
@@ -246,27 +252,40 @@ class LiveBrokerStubAdapter(BrokerAdapter):
 
 class IBKRPaperBrokerAdapter(BrokerAdapter):
     """
-    BrokerAdapter backed by the IBKR Client Portal Gateway in paper mode.
+    BrokerAdapter for the IBKR paper account.
 
-    Paper accounts only — account_id must start with 'DU'.
-    The adapter pulls real account state from the gateway so safety
-    guardrails (position size, daily loss, etc.) use live values.
+    Two transports, selected by secrets.api_mode (IBKR_API_MODE):
+      "tws"    IBKRTwsPaperBroker — IB Gateway socket API (paper port 4002),
+               gateway lifecycle managed by IBC in the ib-gateway container
+      "cpapi"  IBKRPaperBroker    — Client Portal Gateway REST (legacy default)
+
+    Paper accounts only — account_id must start with 'DU'. Orders additionally
+    require IBKR_PAPER_TRADING_ENABLED=true (checked here AND in the broker
+    AND in ibkr_paper_pipeline.submit_decision — defense in depth). The
+    adapter pulls real account state from the gateway so safety guardrails
+    (position size, daily loss, etc.) use live values.
 
     Usage
     ─────
-    # Credentials from env vars or .ibkr_secrets.json:
+    # Credentials from env vars, AWS Secrets Manager, or .ibkr_secrets.json:
     adapter = IBKRPaperBrokerAdapter()
 
     # Explicit credentials:
     adapter = IBKRPaperBrokerAdapter(
-        IBKRSecrets(gateway_url="https://localhost:5001", account_id="DU1234567")
+        IBKRSecrets(api_mode="tws", tws_host="ib-gateway", tws_port=4004,
+                    client_id=11, account_id="DU1234567")
     )
     """
 
     mode = TradingMode.PAPER
 
     def __init__(self, secrets: IBKRSecrets | None = None) -> None:
-        self._ibkr = IBKRPaperBroker(secrets=secrets, auto_start=True)
+        secrets = secrets or load_secrets()
+        self._api_mode: str = getattr(secrets, "api_mode", "cpapi") or "cpapi"
+        if self._api_mode == "tws":
+            self._ibkr: BaseBroker = IBKRTwsPaperBroker(secrets=secrets, auto_start=True)
+        else:
+            self._ibkr = IBKRPaperBroker(secrets=secrets, auto_start=True)
         self._account_id: str = getattr(
             getattr(self._ibkr, "_secrets", None), "account_id", ""
         ) or ""
@@ -278,43 +297,71 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
     def account_id(self) -> str:
         return self._account_id
 
+    @property
+    def api_mode(self) -> str:
+        return self._api_mode
+
     def close(self) -> None:
-        """Stop the tickle thread and close the HTTP session."""
+        """Stop background threads and close the connection."""
         self._ibkr.close()
 
     def get_latest_price(self, symbol: str) -> float | None:
         return self._ibkr.get_latest_price(symbol)
 
     def health(self) -> dict:
-        """Return gateway health status (reachable, authenticated, paper_only)."""
-        return self._ibkr._client.health()
+        """Gateway health (reachable, authenticated, state, trading_enabled…)."""
+        if hasattr(self._ibkr, "health"):
+            h = self._ibkr.health()                       # TWS broker
+        else:
+            h = self._ibkr._client.health()               # CP broker
+            h.setdefault("api_mode", "cpapi")
+            h.setdefault(
+                "state",
+                "CONNECTED" if h.get("authenticated")
+                else ("AUTH_REQUIRED" if h.get("reachable") else "DISCONNECTED"),
+            )
+        h.setdefault("trading_enabled", ibkr_paper_trading_enabled())
+        return h
 
     def tickle(self) -> dict:
-        """Keep the IBKR session alive."""
+        """Keep the IBKR session alive (CP transport only; no-op on TWS)."""
+        if self._api_mode == "tws":
+            return {"tickled": False, "detail": "not needed on the TWS transport"}
         return self._ibkr._client.tickle()
 
     def get_pnl(self) -> dict:
-        """Daily + unrealized + realized P&L from the gateway."""
+        """Daily + unrealized + realized P&L."""
+        if self._api_mode == "tws":
+            return {"daily_pnl": 0.0, "unrealized_pnl": 0.0, "realized_pnl": 0.0}
         return self._ibkr._client.get_account_pnl(self._account_id)
 
     def search_contracts(self, symbol: str, name: bool = False) -> list[dict]:
-        """Search IBKR contracts by symbol. Returns raw list with conid, companyName, sections."""
+        """Search IBKR contracts by symbol (CP transport only)."""
+        if self._api_mode == "tws":
+            raise NotImplementedError("contract search is only available on the cpapi transport")
         return self._ibkr._client.search_contracts(symbol, name=name)
 
     def place_order_raw(self, orders: list[dict]) -> Any:
         """
-        Raw paper order placement for the dev-mode test panel.
+        Raw paper order placement for the dev-mode test panel (CP only).
 
         Bypasses ExecutionService and SafetyGuardrails — for testing only.
-        Automatically injects acctId into each order body before submission.
-        Returns the raw IBKR CP response, which may include confirmation prompts.
+        Still requires IBKR_PAPER_TRADING_ENABLED=true.
         """
+        if not ibkr_paper_trading_enabled():
+            raise PermissionError(
+                "IBKR order submission disabled — set IBKR_PAPER_TRADING_ENABLED=true to enable"
+            )
+        if self._api_mode == "tws":
+            raise NotImplementedError("raw order placement is only available on the cpapi transport")
         account_id = self._ibkr._account_id
         filled = [{**o, "acctId": account_id} for o in orders]
         return self._ibkr._client.place_order_raw(account_id, filled)
 
     def confirm_order_reply(self, reply_id: str) -> Any:
-        """Send confirmed=true to an IBKR order confirmation prompt."""
+        """Send confirmed=true to an IBKR order confirmation prompt (CP only)."""
+        if self._api_mode == "tws":
+            raise NotImplementedError("order replies are only used on the cpapi transport")
         return self._ibkr._client.confirm_order_reply(reply_id)
 
     def place_order(
@@ -326,7 +373,19 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
         limit_price: float | None = None,
         stop_price: float | None = None,
     ) -> Order:
-        """Verify paper account safety before forwarding to IBKR gateway."""
+        """Verify paper account + master switch before forwarding to IBKR."""
+        if not ibkr_paper_trading_enabled():
+            reason = (
+                "IBKR order submission disabled — set IBKR_PAPER_TRADING_ENABLED=true "
+                "to allow paper orders"
+            )
+            logger.warning("IBKR order blocked: %s", reason)
+            return Order(
+                order_id="", symbol=symbol, side=side, order_type=order_type,
+                quantity=quantity, limit_price=None, stop_price=None,
+                status=OrderStatus.REJECTED, notes=reason,
+                submitted_at=now_syd_iso(),
+            )
         account_id = getattr(self, "_account_id", "") or ""
         if not account_id.upper().startswith("DU"):
             reason = (
