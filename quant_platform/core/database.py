@@ -37,6 +37,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
         _upgrade_schema_autonomous_os_v3(conn)
+        _upgrade_schema_autonomous_os_v4(conn)
         _upgrade_schema_hygiene_v1(conn)
         _upgrade_schema_ibkr_paper_v1(conn)
         _upgrade_schema_profitability_v1(conn)
@@ -3751,8 +3752,9 @@ def save_autonomous_report(data: dict) -> str:
                (id, job_id, report_date, generated_at, candidates_tested,
                 candidates_promoted, paper_sessions_updated, degraded_strategies,
                 scanner_symbols_found, recommendations_created, summary, error_log,
-                dry_run, started_at, finished_at, runtime_seconds)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                dry_run, started_at, finished_at, runtime_seconds,
+                gate_failure_breakdown, gate_failure_summary)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 report_id,
                 data.get("job_id"),
@@ -3770,6 +3772,8 @@ def save_autonomous_report(data: dict) -> str:
                 data.get("started_at"),
                 data.get("finished_at"),
                 data.get("runtime_seconds"),
+                json.dumps(data.get("gate_failure_breakdown", [])),
+                json.dumps(data.get("gate_failure_summary", [])),
             ),
         )
     return report_id
@@ -3958,6 +3962,19 @@ def _upgrade_schema_hygiene_v1(conn: sqlite3.Connection) -> None:
 def _upgrade_schema_autonomous_os_v3(conn: sqlite3.Connection) -> None:
     """Full autonomous lifecycle — configurable strategy-generation volume per schedule."""
     _add_column_if_missing(conn, "autonomous_schedule_config", "n_strategies_default", "INTEGER NOT NULL DEFAULT 100")
+
+
+def _upgrade_schema_autonomous_os_v4(conn: sqlite3.Connection) -> None:
+    """
+    Gate Failure Breakdown — structured, per-strategy rejection detail for every
+    stage a candidate can be filtered out at before reaching shadow mode
+    (candidate promotion gate, paper performance gate, duplicate detection,
+    human-review-required), plus an aggregated failure-reason summary. Both are
+    computed once in report_generation and persisted so the report is
+    self-explanatory without needing to inspect logs or the DB directly.
+    """
+    _add_column_if_missing(conn, "autonomous_daily_reports", "gate_failure_breakdown", "TEXT")
+    _add_column_if_missing(conn, "autonomous_daily_reports", "gate_failure_summary",   "TEXT")
 
 
 def _upgrade_schema_ibkr_paper_v1(conn: sqlite3.Connection) -> None:
