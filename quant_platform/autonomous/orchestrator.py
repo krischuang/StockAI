@@ -397,6 +397,174 @@ def check_promotion_thresholds(
     return (len(reasons) == 0), reasons
 
 
+# ── Structured gate-failure detail (for the Gate Failure Breakdown report) ────
+#
+# check_promotion_thresholds() / the paper-gate loop below intentionally keep
+# emitting plain reason strings (used by candidate_events/recommendations and
+# covered by existing tests). These builders recompute the same conditions to
+# additionally produce a machine-readable {metric, value, threshold, action}
+# record per failed check, so the report can render a table instead of a
+# free-text string the user has to parse themselves.
+
+_PROMOTION_CHECK_ACTIONS = {
+    "oos_sharpe":          "Improve strategy edge or gather more out-of-sample data before re-testing.",
+    "max_drawdown":        "Tighten stop-loss / reduce position sizing to control drawdown.",
+    "min_profit_factor":   "Wins don't sufficiently outweigh losses — revisit entry/exit rules.",
+    "max_profit_factor":   "Suspiciously high profit factor — likely overfit; re-validate on more data.",
+    "num_trades":          "Too few trades for a statistically reliable signal — broaden the universe or loosen entry filters.",
+    "val_oos_degradation": "Performance degrades out-of-sample relative to validation — likely overfit to the validation window.",
+    "suspicion_score":     "Multiple overfitting red flags detected (see suspicion flags) — manual review recommended.",
+}
+
+
+def build_promotion_failure_checks(
+    candidate: dict, suspicion_score: float, thresholds: dict,
+) -> list[dict]:
+    """Structured (metric/value/threshold/action) detail for each failed check_promotion_thresholds() condition."""
+    oos_m      = _parse_json(candidate.get("oos_metrics")) or {}
+    val_m      = _parse_json(candidate.get("val_metrics")) or {}
+    oos_sharpe = float(oos_m.get("sharpe") or 0.0)
+    val_sharpe = float(val_m.get("sharpe") or 0.0)
+    max_dd     = abs(float(candidate.get("max_drawdown") or 0.0))
+    pf         = float(candidate.get("profit_factor") or 0.0)
+    n_trades   = int(candidate.get("num_trades") or 0)
+
+    checks: list[dict] = []
+    if oos_sharpe < thresholds["min_oos_sharpe"]:
+        checks.append({
+            "metric": "oos_sharpe", "label": "OOS Sharpe",
+            "value": round(oos_sharpe, 2), "threshold": thresholds["min_oos_sharpe"],
+            "comparator": "below minimum",
+            "reason": f"OOS Sharpe {oos_sharpe:.2f} < required minimum {thresholds['min_oos_sharpe']}",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["oos_sharpe"],
+        })
+    if max_dd > thresholds["max_drawdown"]:
+        checks.append({
+            "metric": "max_drawdown", "label": "Max Drawdown",
+            "value": round(max_dd * 100, 1), "threshold": round(thresholds["max_drawdown"] * 100, 0),
+            "comparator": "above maximum",
+            "reason": f"Max Drawdown {max_dd*100:.1f}% > allowed maximum {thresholds['max_drawdown']*100:.0f}%",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["max_drawdown"],
+        })
+    if pf < thresholds["min_profit_factor"]:
+        checks.append({
+            "metric": "min_profit_factor", "label": "Profit Factor (too low)",
+            "value": round(pf, 2), "threshold": thresholds["min_profit_factor"],
+            "comparator": "below minimum",
+            "reason": f"Profit Factor {pf:.2f} < required minimum {thresholds['min_profit_factor']}",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["min_profit_factor"],
+        })
+    if pf > thresholds["max_profit_factor_cap"]:
+        checks.append({
+            "metric": "max_profit_factor", "label": "Profit Factor (suspiciously high)",
+            "value": round(pf, 2), "threshold": thresholds["max_profit_factor_cap"],
+            "comparator": "above cap",
+            "reason": f"Profit Factor {pf:.2f} > cap {thresholds['max_profit_factor_cap']} (suspicious)",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["max_profit_factor"],
+        })
+    if n_trades < thresholds["min_trades"]:
+        checks.append({
+            "metric": "num_trades", "label": "Trade Count",
+            "value": n_trades, "threshold": thresholds["min_trades"],
+            "comparator": "below minimum",
+            "reason": f"Trade Count {n_trades} < required minimum {thresholds['min_trades']}",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["num_trades"],
+        })
+    max_deg = thresholds["max_val_oos_degradation"]
+    if val_sharpe > 0.1 and oos_sharpe < val_sharpe * (1.0 - max_deg):
+        deg_pct = (1.0 - oos_sharpe / val_sharpe) * 100
+        checks.append({
+            "metric": "val_oos_degradation", "label": "Validation→OOS Degradation",
+            "value": round(deg_pct, 0), "threshold": round(max_deg * 100, 0),
+            "comparator": "above maximum",
+            "reason": f"Validation→OOS Sharpe degradation {deg_pct:.0f}% > max {max_deg*100:.0f}%",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["val_oos_degradation"],
+        })
+    if suspicion_score > thresholds["max_suspicion_score"]:
+        checks.append({
+            "metric": "suspicion_score", "label": "Suspicion Score",
+            "value": round(suspicion_score, 0), "threshold": thresholds["max_suspicion_score"],
+            "comparator": "above maximum",
+            "reason": f"Suspicion Score {suspicion_score:.0f} > max {thresholds['max_suspicion_score']:.0f}",
+            "suggested_action": _PROMOTION_CHECK_ACTIONS["suspicion_score"],
+        })
+    return checks
+
+
+_PAPER_GATE_CHECK_ACTIONS = {
+    "paper_days":      "Allow more calendar days in paper trading before re-evaluating for shadow eligibility.",
+    "paper_trades":    "Not enough paper trades yet to evaluate — allow more trading days to accumulate fills.",
+    "paper_sharpe":    "Live paper performance is weak — keep monitoring or consider retiring the strategy.",
+    "paper_return":    "Paper trading is currently unprofitable — keep monitoring before promoting.",
+    "paper_drawdown":  "Paper drawdown exceeds tolerance — consider pausing until it recovers.",
+    "degradation":     "Session flagged WATCH/DEGRADED by decay checks — investigate before promoting.",
+    "last_error":      "Investigate the paper-trading runner error for this strategy's universe/data feed.",
+}
+
+
+def build_paper_gate_failure_checks(session: dict, thresholds: dict, days: int) -> list[dict]:
+    """Structured (metric/value/threshold/action) detail for each failed paper-performance-gate condition."""
+    t            = thresholds
+    trades       = int(session.get("total_trades") or 0)
+    sharpe       = float(session.get("sharpe") or 0.0)
+    total_return = float(session.get("total_return") or 0.0)
+    max_dd       = abs(float(session.get("max_drawdown") or 0.0))
+    degradation  = session.get("degradation", "OK")
+    last_error   = session.get("last_error") or ""
+
+    checks: list[dict] = []
+    if days < t["min_paper_days"]:
+        checks.append({
+            "metric": "paper_days", "label": "Paper Trading Days",
+            "value": days, "threshold": t["min_paper_days"], "comparator": "below minimum",
+            "reason": f"Paper Trading Days {days} < required minimum {t['min_paper_days']}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["paper_days"],
+        })
+    if trades < t["min_paper_trades"]:
+        checks.append({
+            "metric": "paper_trades", "label": "Paper Trade Count",
+            "value": trades, "threshold": t["min_paper_trades"], "comparator": "below minimum",
+            "reason": f"Paper Trade Count {trades} < required minimum {t['min_paper_trades']}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["paper_trades"],
+        })
+    if sharpe < t["min_paper_sharpe"]:
+        checks.append({
+            "metric": "paper_sharpe", "label": "Paper Sharpe",
+            "value": round(sharpe, 2), "threshold": t["min_paper_sharpe"], "comparator": "below minimum",
+            "reason": f"Paper Sharpe {sharpe:.2f} < required minimum {t['min_paper_sharpe']}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["paper_sharpe"],
+        })
+    if total_return < t["min_paper_return"]:
+        checks.append({
+            "metric": "paper_return", "label": "Paper Return",
+            "value": round(total_return, 4), "threshold": t["min_paper_return"], "comparator": "below minimum",
+            "reason": f"Paper Return {total_return:.2%} < required minimum {t['min_paper_return']:.2%}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["paper_return"],
+        })
+    if max_dd > t["max_paper_drawdown"]:
+        checks.append({
+            "metric": "paper_drawdown", "label": "Paper Drawdown",
+            "value": round(max_dd, 4), "threshold": t["max_paper_drawdown"], "comparator": "above maximum",
+            "reason": f"Paper Drawdown {max_dd:.2%} > allowed maximum {t['max_paper_drawdown']:.2%}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["paper_drawdown"],
+        })
+    if degradation != "OK":
+        checks.append({
+            "metric": "degradation", "label": "Session Degradation",
+            "value": degradation, "threshold": "OK", "comparator": "not OK",
+            "reason": f"Session Degradation is {degradation} (must be OK)",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["degradation"],
+        })
+    if last_error:
+        checks.append({
+            "metric": "last_error", "label": "Runner Error",
+            "value": last_error, "threshold": "no error", "comparator": "error present",
+            "reason": f"Runner error: {last_error!r}",
+            "suggested_action": _PAPER_GATE_CHECK_ACTIONS["last_error"],
+        })
+    return checks
+
+
 # ── Candidate signature (same-day duplicate detection) ────────────────────────
 
 def candidate_signature(candidate: dict) -> str:
@@ -919,6 +1087,7 @@ class PipelineOrchestrator:
         # deletes rows or events — duplicates are simply excluded from
         # `candidate_ids` and recorded via a DUPLICATE_SKIPPED event.
         skipped_duplicate = 0
+        duplicate_details: list[dict] = []
         if not dry_run and candidates:
             seen_today = {
                 candidate_signature(c)
@@ -932,6 +1101,11 @@ class PipelineOrchestrator:
                 sig = candidate_signature(c)
                 if sig in seen_today or sig in seen_this_batch:
                     skipped_duplicate += 1
+                    duplicate_details.append({
+                        "id":     c["id"],
+                        "name":   c.get("name", c["id"][:8]),
+                        "reason": "Equivalent strategy already generated earlier today",
+                    })
                     database.save_candidate_event({
                         "candidate_id": c["id"],
                         "event_type":   "DUPLICATE_SKIPPED",
@@ -955,6 +1129,7 @@ class PipelineOrchestrator:
             "selected_count":    len(top),
             "candidate_ids":     [c["id"] for c in top],
             "skipped_duplicate": skipped_duplicate,
+            "duplicate_details": duplicate_details,
         }
 
     # ── Step 4: Suspicion Scoring ─────────────────────────────────────────────
@@ -1193,7 +1368,8 @@ class PipelineOrchestrator:
             else:
                 would_reject.append({
                     "id": cid, "name": candidate_name,
-                    "reasons": rejection_reasons, "suspicion": suspicion
+                    "reasons": rejection_reasons, "suspicion": suspicion,
+                    "checks": build_promotion_failure_checks(candidate, suspicion, self.thresholds),
                 })
                 if not database.recommendation_exists(job_id, cid, "review_candidate"):
                     database.save_autonomous_recommendation({
@@ -1237,8 +1413,8 @@ class PipelineOrchestrator:
             "promoted":      promoted,
             "skipped":       skipped,
             "promoted_ids":  promoted_ids,
-            "would_promote": would_promote if dry_run else [],
-            "would_reject":  would_reject  if dry_run else [],
+            "would_promote": would_promote,
+            "would_reject":  would_reject,
             "would_review":  would_review,
             "dry_run":       dry_run,
         }
@@ -1349,18 +1525,20 @@ class PipelineOrchestrator:
                 "degradation": degradation,
             }
 
+            if qualifies:
+                passed_ids.append(candidate_id)
+                would_pass.append({"id": candidate_id, "name": candidate_name, "reasons": reasons, **metrics})
+            else:
+                failed_ids.append(candidate_id)
+                would_fail.append({
+                    "id": candidate_id, "name": candidate_name, "reasons": reasons, **metrics,
+                    "checks": build_paper_gate_failure_checks(sess, t, days),
+                })
+
             if dry_run:
-                (would_pass if qualifies else would_fail).append(
-                    {"id": candidate_id, "name": candidate_name, "reasons": reasons, **metrics}
-                )
-                if qualifies:
-                    passed_ids.append(candidate_id)
-                else:
-                    failed_ids.append(candidate_id)
                 continue
 
             if qualifies:
-                passed_ids.append(candidate_id)
                 database.save_candidate_event({
                     "candidate_id": candidate_id,
                     "event_type":   "PAPER_GATE_PASSED",
@@ -1383,7 +1561,6 @@ class PipelineOrchestrator:
                         "dry_run":             False,
                     })
             else:
-                failed_ids.append(candidate_id)
                 database.save_candidate_event({
                     "candidate_id": candidate_id,
                     "event_type":   "PAPER_GATE_FAILED",
@@ -1403,8 +1580,8 @@ class PipelineOrchestrator:
             "failed":     len(failed_ids),
             "passed_ids": passed_ids,
             "failed_ids": failed_ids,
-            "would_pass": would_pass if dry_run else [],
-            "would_fail": would_fail if dry_run else [],
+            "would_pass": would_pass,
+            "would_fail": would_fail,
             "dry_run":    dry_run,
         }
 
@@ -2750,6 +2927,84 @@ class PipelineOrchestrator:
 
     # ── Step 20: Report Generation ────────────────────────────────────────────
 
+    @staticmethod
+    def _build_gate_failure_breakdown(
+        sel_ctx: dict, promo_ctx: dict, gate_ctx: dict,
+    ) -> tuple[list[dict], list[dict]]:
+        """
+        Flatten every stage a candidate can be filtered out at before reaching
+        shadow mode — duplicate detection, the candidate promotion gate, the
+        human-review-required hold, and the paper performance gate — into one
+        per-strategy breakdown list plus an aggregated failure-reason summary.
+
+        This exists so the Autonomous OS report is self-explanatory: an operator
+        should never need to open backend logs or query the DB to see *why* a
+        specific strategy didn't make it to shadow mode.
+        """
+        breakdown: list[dict] = []
+
+        for d in sel_ctx.get("duplicate_details", []):
+            breakdown.append({
+                "strategy_name":    d.get("name"),
+                "strategy_id":      d.get("id"),
+                "stage":            "Duplicate Detection",
+                "reason":           d.get("reason", "Duplicate strategy"),
+                "checks":           [],
+                "suggested_action": "No action needed — an economically-identical strategy was already evaluated earlier today.",
+            })
+
+        for r in promo_ctx.get("would_reject", []):
+            checks = r.get("checks", [])
+            breakdown.append({
+                "strategy_name":    r.get("name"),
+                "strategy_id":      r.get("id"),
+                "stage":            "Candidate Promotion Gate",
+                "reason":           "; ".join(r.get("reasons", [])),
+                "checks":           checks,
+                "suggested_action": checks[0]["suggested_action"] if checks else "Review rejection reasons manually.",
+            })
+
+        for r in promo_ctx.get("would_review", []):
+            breakdown.append({
+                "strategy_name":    r.get("name"),
+                "strategy_id":      r.get("id"),
+                "stage":            "Human Review Required",
+                "reason":           r.get("reason", "PASSED_WITH_WARNINGS"),
+                "checks":           [],
+                "suggested_action": "Review filter warnings and manually approve or reject promotion.",
+            })
+
+        for r in gate_ctx.get("would_fail", []):
+            checks = r.get("checks", [])
+            breakdown.append({
+                "strategy_name":    r.get("name"),
+                "strategy_id":      r.get("id"),
+                "stage":            "Paper Performance Gate",
+                "reason":           "; ".join(r.get("reasons", [])),
+                "checks":           checks,
+                "suggested_action": checks[0]["suggested_action"] if checks else "Review rejection reasons manually.",
+            })
+
+        # Aggregate: one bucket per (stage, check label) — or per-stage fallback
+        # for entries with no structured checks (duplicates / human review).
+        counts: dict[str, int] = {}
+        thresholds_by_cat: dict[str, str] = {}
+        for entry in breakdown:
+            if entry["checks"]:
+                for c in entry["checks"]:
+                    cat = f"{c['label']} {c['comparator']} {c['threshold']}"
+                    counts[cat] = counts.get(cat, 0) + 1
+            else:
+                cat = entry["stage"]
+                counts[cat] = counts.get(cat, 0) + 1
+
+        failure_summary = [
+            {"category": cat, "count": n}
+            for cat, n in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+
+        return breakdown, failure_summary
+
     def _step_report_generation(self, job_id: str, context: dict) -> dict:
         scanner_ctx  = context.get("scanner", {})
         sd_ctx       = context.get("strategy_discovery", {})
@@ -2846,6 +3101,10 @@ class PipelineOrchestrator:
             "dry_run":               context.get("__dry_run__", False),
         }
 
+        gate_failure_breakdown, gate_failure_summary = self._build_gate_failure_breakdown(
+            sel_ctx, promo_ctx, gate_ctx
+        )
+
         report_id = database.save_autonomous_report({
             "job_id":                  job_id,
             "report_date":             today_syd().isoformat(),
@@ -2864,9 +3123,14 @@ class PipelineOrchestrator:
                 (parse_syd(_now()) - parse_syd(context.get("__started_at__", _now()))).total_seconds()
                 if context.get("__started_at__") else 0
             ),
+            "gate_failure_breakdown":  gate_failure_breakdown,
+            "gate_failure_summary":    gate_failure_summary,
         })
 
-        logger.info("Report generated: %s", report_id[:8])
+        logger.info(
+            "Report generated: %s (%d gate failure(s) explained)",
+            report_id[:8], len(gate_failure_breakdown),
+        )
         return {"report_id": report_id, "summary": summary}
 
 
