@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..core import database
-from ..core.timeutils import now_syd_iso
+from ..core.timeutils import now_syd_iso, today_syd
 from .brokers.base import (
     Account,
     BaseBroker,
@@ -414,7 +414,16 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
         )
 
     def build_context(self, strategy_id: str = "") -> "OrderContext":
-        """Pull live account state from the IBKR gateway for safety checks."""
+        """Pull live account state from the IBKR gateway for safety checks.
+
+        daily_realised_pnl/trades_today/traded_notional_today were previously
+        hardcoded to 0 here (and still are in the other adapters below) —
+        which silently disabled the "max trades/day" and "daily loss" safety
+        checks in SafetyGuardrails.validate() for every order, since those
+        checks compare against fields that never moved. Computed for real
+        here since this is the adapter the live autonomous IBKR paper
+        pipeline actually uses.
+        """
         try:
             account = self._ibkr.get_account()
             positions = {p.symbol: p.market_value for p in self._ibkr.get_all_positions()}
@@ -422,14 +431,46 @@ class IBKRPaperBrokerAdapter(BrokerAdapter):
             account = Account(broker="ibkr_paper", equity=0, cash=0,
                               buying_power=0, num_positions=0)
             positions = {}
+
+        today = today_syd().isoformat()
+        trades_today = 0
+        traded_notional_today = 0.0
+        daily_realised_pnl = 0.0
+        try:
+            decisions_by_id = {
+                d["id"]: d for d in database.get_ibkr_paper_decisions(limit=2000)
+            }
+            for order in database.get_ibkr_paper_orders(status="filled", limit=2000):
+                if not order.get("submitted_at", "").startswith(today):
+                    continue
+                dec = decisions_by_id.get(order.get("decision_id"))
+                if not dec:
+                    continue
+                qty = float(dec.get("quantity", 0) or 0)
+                price = float(dec.get("estimated_price", 0) or 0)
+                trades_today += 1
+                traded_notional_today += abs(qty * price)
+
+            snapshots_today = [
+                s for s in database.get_ibkr_account_snapshots(limit=200)
+                if s.get("snapshot_at", "").startswith(today)
+            ]
+            if snapshots_today:
+                start_of_day_equity = float(snapshots_today[-1].get("equity", 0) or 0)
+                if start_of_day_equity > 0:
+                    daily_realised_pnl = account.equity - start_of_day_equity
+        except Exception as exc:
+            logger.warning("IBKRPaperBrokerAdapter.build_context: daily stats unavailable: %s", exc)
+
         return OrderContext(
             equity=account.equity,
             cash=account.cash,
             open_positions=positions,
-            daily_realised_pnl=0.0,
+            daily_realised_pnl=daily_realised_pnl,
             peak_equity=account.equity,
-            trades_today=0,
+            trades_today=trades_today,
             mode=self.mode,
+            traded_notional_today=traded_notional_today,
         )
 
 

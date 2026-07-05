@@ -92,10 +92,17 @@ class SafetyConfig:
     allowed_symbols: list[str] = field(default_factory=list)   # empty = all allowed
     blocked_symbols: list[str] = field(default_factory=list)
 
+    # Turnover — order-level defense in depth; the primary enforcement is
+    # portfolio-wide (portfolio_risk/risk_limits.py's max_daily_turnover_pct,
+    # checked pre-order-generation). This catches the same failure mode one
+    # layer closer to the broker call.
+    max_turnover_pct: float | None = None   # None = unenforced at this layer
+
     # Market hours (UTC)
     market_hours_check: bool = True
     market_open_utc: str = "13:30"          # NYSE open
     market_close_utc: str = "20:00"         # NYSE close
+    market_hours_hard_block: bool = False   # False = warning only (dev/paper default); True = reject
 
     # Mode enforcement — which trading modes get safety checks applied.
     # Default: all modes (PAPER, SHADOW, LIVE) so safety is never bypassed in dev/test.
@@ -112,6 +119,42 @@ class SafetyConfig:
         return cls(**filtered)
 
 
+# ── Live trading preparation — scaffolding only ───────────────────────────────
+#
+# Live execution is not implemented. IBKRLiveBrokerAdapter._broker() (see
+# execution/adapters.py) raises NotImplementedError unconditionally and is
+# never instantiated by any pipeline step — a structural block, not a flag
+# that could be flipped by mistake. Nothing in the codebase reads
+# LIVE_TRADING_ENABLED, LIVE_TRADING_CAPITAL_CAP, or LIVE_RISK_LIMITS today;
+# they exist so that whenever a real live-account broker is implemented, the
+# tighter risk posture and explicit opt-in are already designed rather than
+# retrofitted under pressure. Reaching strategy_candidates.status ==
+# LIVE_READY (see autonomous/orchestrator.py::_step_live_readiness_evaluation)
+# never places a real order on its own — it requires this env flag AND a
+# concrete live broker implementation AND OPERATOR_SIGN_OFF, none of which
+# exist yet.
+
+LIVE_TRADING_ENABLED_ENV_VAR = "LIVE_TRADING_ENABLED"  # unset/false today; always fails closed
+LIVE_TRADING_CAPITAL_CAP_USD = 500.0  # tiny cap for the first live deployment, once one exists
+
+# Deliberately tighter than SafetyConfig()'s paper-mode defaults — live
+# capital should be materially more conservative than paper until a real
+# track record justifies loosening it.
+LIVE_RISK_LIMITS = SafetyConfig(
+    max_daily_loss_pct=0.01,
+    max_drawdown_pct=0.05,
+    max_position_size_pct=0.05,
+    max_order_size_pct=0.03,
+    max_open_positions=5,
+    max_trades_per_day=10,
+    max_leverage=1.0,
+    max_turnover_pct=0.25,
+    market_hours_check=True,
+    market_hours_hard_block=True,
+    enforce_for_modes=[TradingMode.LIVE],
+)
+
+
 @dataclass
 class OrderContext:
     """Snapshot of account state at order submission time."""
@@ -122,6 +165,7 @@ class OrderContext:
     peak_equity: float
     trades_today: int
     mode: TradingMode
+    traded_notional_today: float = 0.0
 
 
 @dataclass
@@ -259,8 +303,19 @@ class SafetyGuardrails:
             open_t = _parse_time(self.cfg.market_open_utc)
             close_t = _parse_time(self.cfg.market_close_utc)
             if not (open_t <= now_utc <= close_t):
-                warnings.append(
-                    f"Order submitted outside market hours {self.cfg.market_open_utc}–{self.cfg.market_close_utc} UTC"
+                msg = f"Order submitted outside market hours {self.cfg.market_open_utc}–{self.cfg.market_close_utc} UTC"
+                if self.cfg.market_hours_hard_block:
+                    violations.append(msg)
+                else:
+                    warnings.append(msg)
+
+        # 11. Turnover — order-level defense in depth (portfolio-wide cap is
+        # the primary enforcement, in portfolio_risk/risk_limits.py)
+        if self.cfg.max_turnover_pct is not None and context.equity > 0:
+            turnover_pct = (context.traded_notional_today + order_value) / context.equity
+            if turnover_pct > self.cfg.max_turnover_pct:
+                violations.append(
+                    f"Daily turnover {turnover_pct:.1%} would exceed max {self.cfg.max_turnover_pct:.1%} of equity"
                 )
 
         approved = len(violations) == 0
