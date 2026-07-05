@@ -35,6 +35,7 @@ def init(path: str | Path) -> None:
         _upgrade_schema_pt(conn)
         _upgrade_schema_pt_v1(conn)
         _upgrade_schema_pt_v2(conn)
+        _upgrade_schema_pt_v3(conn)
         _upgrade_schema_autonomous_os(conn)
         _upgrade_schema_autonomous_os_v2(conn)
         _upgrade_schema_autonomous_os_v3(conn)
@@ -3318,6 +3319,19 @@ def _upgrade_schema_pt_v2(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "paper_trading_sessions", "deleted_reason", "TEXT")
 
 
+def _upgrade_schema_pt_v3(conn: sqlite3.Connection) -> None:
+    """PASSED_WITH_WARNINGS candidates auto-promote into paper trading (flagged)
+    instead of requiring human approval first — paper trading is the risk-free
+    validation stage, so warnings shouldn't block entry into it. These columns
+    denormalise the originating candidate's classification/warnings onto the
+    session itself so every downstream view (list, detail, reports) can show
+    the flag without an extra join, even if the candidate row later changes.
+    """
+    _add_column_if_missing(conn, "paper_trading_sessions", "origin_classification", "TEXT")
+    _add_column_if_missing(conn, "paper_trading_sessions", "warning_reasons",        "TEXT")
+    _add_column_if_missing(conn, "paper_trading_sessions", "has_warnings",           "INTEGER NOT NULL DEFAULT 0")
+
+
 # ── Accounts ──────────────────────────────────────────────────────────────────
 
 def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: str = "USD") -> dict:
@@ -3335,22 +3349,27 @@ def create_paper_account(name: str, starting_cash: float = 100_000.0, currency: 
 # ── Sessions ──────────────────────────────────────────────────────────────────
 
 def create_paper_session(
-    strategy_candidate_id: str,
-    initial_cash:          float = 100_000.0,
-    notes:                 str   = "",
-    config:                str   = "{}",
-    account_id:            str | None = None,
+    strategy_candidate_id:  str,
+    initial_cash:           float = 100_000.0,
+    notes:                  str   = "",
+    config:                 str   = "{}",
+    account_id:             str | None = None,
+    origin_classification:  str | None = None,
+    warning_reasons:        list[str] | None = None,
 ) -> dict:
-    sess_id = str(__import__("uuid").uuid4())
-    now     = now_syd_iso()
+    sess_id      = str(__import__("uuid").uuid4())
+    now          = now_syd_iso()
+    has_warnings = 1 if warning_reasons else 0
     with _connect() as conn:
         conn.execute(
             """INSERT INTO paper_trading_sessions
                (id, strategy_candidate_id, account_id, status, started_at,
-                initial_cash, current_cash, current_equity, notes, config, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                initial_cash, current_cash, current_equity, notes, config, created_at,
+                origin_classification, warning_reasons, has_warnings)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sess_id, strategy_candidate_id, account_id, "CREATED", now,
-             initial_cash, initial_cash, initial_cash, notes, config, now),
+             initial_cash, initial_cash, initial_cash, notes, config, now,
+             origin_classification, json.dumps(warning_reasons or []), has_warnings),
         )
     return get_paper_session(sess_id)  # type: ignore[return-value]
 

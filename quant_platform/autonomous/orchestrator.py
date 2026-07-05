@@ -1181,11 +1181,11 @@ class PipelineOrchestrator:
         scores     = context.get("suspicion_scoring", {}).get("scores", [])
         scores_map = {s["id"]: s for s in scores}
         promoted     = 0
+        flagged      = 0  # promoted with warnings — subset of promoted, not blocked
         skipped      = 0
         promoted_ids:  list[str]  = []
         would_promote: list[dict] = []
         would_reject:  list[dict] = []
-        would_review:  list[dict] = []
 
         for cid, score_info in scores_map.items():
             candidate = database.get_strategy_candidate(cid)
@@ -1212,49 +1212,20 @@ class PipelineOrchestrator:
                 skipped += 1
                 continue
 
-            # PASSED_WITH_WARNINGS candidates require human review — never auto-promote
-            if candidate.get("candidate_classification") == "PASSED_WITH_WARNINGS":
-                candidate_name = candidate.get("name", cid[:8])
-                warning_reasons = candidate.get("filter_warnings") or []
-                if isinstance(warning_reasons, str):
-                    import json as _json
-                    try:
-                        warning_reasons = _json.loads(warning_reasons)
-                    except Exception:
-                        warning_reasons = []
-                would_review.append({
-                    "id":             cid,
-                    "name":           candidate_name,
-                    "warning_reasons": warning_reasons,
-                    "reason":         "PASSED_WITH_WARNINGS — requires human review before promotion",
-                })
-                database.save_candidate_event({
-                    "candidate_id": cid,
-                    "event_type":   "REVIEW_REQUIRED",
-                    "reason":       "PASSED_WITH_WARNINGS: auto-promotion blocked; human review required",
-                    "metadata":     {"warning_reasons": warning_reasons},
-                    "job_id":       job_id,
-                    "dry_run":      dry_run,
-                })
-                if not database.recommendation_exists(job_id, cid, "review_required"):
-                    database.save_autonomous_recommendation({
-                        "job_id":              job_id,
-                        "recommendation_type": "review_required",
-                        "candidate_id":        cid,
-                        "title":               f"Review required: {candidate_name}",
-                        "reason":              (
-                            "PASSED_WITH_WARNINGS — requires human review before promotion: "
-                            + "; ".join(warning_reasons)
-                        ),
-                        "data": {
-                            "warning_reasons": warning_reasons,
-                            "dry_run":         dry_run,
-                        },
-                        "status":  "pending",
-                        "dry_run": dry_run,
-                    })
-                skipped += 1
-                continue
+            # PASSED_WITH_WARNINGS candidates auto-promote to paper trading like any
+            # other candidate — paper trading is the risk-free validation stage, so
+            # a warning shouldn't block entry into it. The warning is preserved and
+            # flagged on the session (see below) rather than gating promotion; human
+            # attention is reserved for true policy exceptions (live deployment,
+            # threshold/policy changes, emergency overrides).
+            has_warnings = candidate.get("candidate_classification") == "PASSED_WITH_WARNINGS"
+            warning_reasons: list = candidate.get("filter_warnings") or []
+            if isinstance(warning_reasons, str):
+                import json as _json
+                try:
+                    warning_reasons = _json.loads(warning_reasons)
+                except Exception:
+                    warning_reasons = []
 
             suspicion = score_info["score"]
             qualifies, rejection_reasons = check_promotion_thresholds(
@@ -1275,18 +1246,27 @@ class PipelineOrchestrator:
                             database.set_strategy_candidate_status(
                                 cid, StrategyStatus.PAPER_TRADING_CANDIDATE.value
                             )
+                            # Flagged (warning) candidates get reduced position sizing
+                            # rather than blocked entry — smaller initial priority,
+                            # not a human approval gate.
+                            max_position_pct = 0.05 if has_warnings else 0.10
                             session = database.create_paper_session(
                                 strategy_candidate_id=cid,
                                 initial_cash=100_000.0,
-                                notes=f"Auto-promoted by autonomous pipeline (job {job_id[:8]})",
+                                notes=(
+                                    f"Auto-promoted by autonomous pipeline (job {job_id[:8]})"
+                                    + (" — flagged: " + "; ".join(warning_reasons) if has_warnings else "")
+                                ),
                                 config=json.dumps({
                                     "fee_rate":             0.0005,
                                     "slippage_rate":        0.001,
                                     "max_open_positions":   10,
-                                    "max_position_pct":     0.10,
+                                    "max_position_pct":     max_position_pct,
                                     "min_cash_buffer_pct":  0.05,
                                     "allow_fractional_shares": True,
                                 }),
+                                origin_classification=candidate.get("candidate_classification"),
+                                warning_reasons=warning_reasons if has_warnings else None,
                             )
                             database.update_paper_session(session["id"], {"status": "ACTIVE"})
                             database.set_strategy_candidate_status(
@@ -1294,18 +1274,24 @@ class PipelineOrchestrator:
                             )
                             database.save_autonomous_recommendation({
                                 "job_id":              job_id,
-                                "recommendation_type": "promote_to_paper",
+                                "recommendation_type": "promote_to_paper_with_warnings" if has_warnings else "promote_to_paper",
                                 "candidate_id":        cid,
                                 "session_id":          session["id"],
-                                "title":               f"Auto-promoted: {candidate_name}",
+                                "title":               (
+                                    f"⚠ Auto-promoted (flagged): {candidate_name}" if has_warnings
+                                    else f"Auto-promoted: {candidate_name}"
+                                ),
                                 "reason":              (
                                     f"OOS sharpe={oos_sharpe:.2f}, "
                                     f"suspicion_score={suspicion:.0f}/100"
+                                    + (f" — warnings: {'; '.join(warning_reasons)}" if has_warnings else "")
                                 ),
                                 "data": {
                                     "session_id":      session["id"],
                                     "suspicion_score": suspicion,
                                     "suspicion_flags": score_info["flags"],
+                                    "has_warnings":    has_warnings,
+                                    "warning_reasons": warning_reasons,
                                 },
                                 "status":          "auto_executed",
                                 "suspicion_score": suspicion,
@@ -1323,15 +1309,20 @@ class PipelineOrchestrator:
                                     "oos_sharpe":        oos_sharpe,
                                     "suspicion_score":   suspicion,
                                     "suspicion_flags":   score_info["flags"],
+                                    "has_warnings":      has_warnings,
+                                    "warning_reasons":   warning_reasons,
                                 },
                                 "job_id":  job_id,
                                 "dry_run": False,
                             })
                             promoted += 1
                             promoted_ids.append(cid)
+                            if has_warnings:
+                                flagged += 1
                             logger.info(
-                                "Auto-promoted %s → session %s (suspicion=%.0f)",
-                                candidate_name, session["id"][:8], suspicion
+                                "Auto-promoted %s → session %s (suspicion=%.0f%s)",
+                                candidate_name, session["id"][:8], suspicion,
+                                ", flagged" if has_warnings else "",
                             )
                     except Exception as exc:
                         logger.warning("Failed to promote %s: %s", cid[:8], exc)
@@ -1340,16 +1331,22 @@ class PipelineOrchestrator:
                     if not database.recommendation_exists(job_id, cid, "promote_to_paper"):
                         database.save_autonomous_recommendation({
                             "job_id":              job_id,
-                            "recommendation_type": "promote_to_paper",
+                            "recommendation_type": "promote_to_paper_with_warnings" if has_warnings else "promote_to_paper",
                             "candidate_id":        cid,
-                            "title":               f"[DRY RUN] Would promote: {candidate_name}",
+                            "title":               (
+                                f"[DRY RUN] Would promote (flagged): {candidate_name}" if has_warnings
+                                else f"[DRY RUN] Would promote: {candidate_name}"
+                            ),
                             "reason":              (
                                 f"OOS sharpe={oos_sharpe:.2f}, "
                                 f"suspicion_score={suspicion:.0f}/100"
+                                + (f" — warnings: {'; '.join(warning_reasons)}" if has_warnings else "")
                             ),
                             "data": {
                                 "suspicion_score": suspicion,
                                 "suspicion_flags": score_info["flags"],
+                                "has_warnings":    has_warnings,
+                                "warning_reasons": warning_reasons,
                                 "dry_run":         True,
                             },
                             "status":          "dry_run_pending",
@@ -1360,11 +1357,16 @@ class PipelineOrchestrator:
                             "candidate_id": cid,
                             "event_type":   "DRY_RUN_WOULD_PROMOTE",
                             "reason":       f"Dry run: would promote with suspicion={suspicion:.0f}/100",
-                            "metadata":     {"suspicion_score": suspicion, "oos_sharpe": oos_sharpe},
+                            "metadata":     {
+                                "suspicion_score": suspicion, "oos_sharpe": oos_sharpe,
+                                "has_warnings": has_warnings, "warning_reasons": warning_reasons,
+                            },
                             "job_id":       job_id,
                             "dry_run":      True,
                         })
                     promoted += 1
+                    if has_warnings:
+                        flagged += 1
             else:
                 would_reject.append({
                     "id": cid, "name": candidate_name,
@@ -1406,16 +1408,16 @@ class PipelineOrchestrator:
                 skipped += 1
 
         logger.info(
-            "Paper session creation: promoted=%d skipped=%d dry_run=%s",
-            promoted, skipped, dry_run
+            "Paper session creation: promoted=%d (flagged=%d) skipped=%d dry_run=%s",
+            promoted, flagged, skipped, dry_run
         )
         return {
             "promoted":      promoted,
+            "flagged":       flagged,
             "skipped":       skipped,
             "promoted_ids":  promoted_ids,
             "would_promote": would_promote,
             "would_reject":  would_reject,
-            "would_review":  would_review,
             "dry_run":       dry_run,
         }
 
@@ -2731,13 +2733,32 @@ class PipelineOrchestrator:
                         "dry_run":      False,
                     })
                 if not database.recommendation_exists_today(strategy_id, "operator_live_signoff_required"):
+                    origin_warnings = candidate.get("filter_warnings") or []
+                    if isinstance(origin_warnings, str):
+                        import json as _json
+                        try:
+                            origin_warnings = _json.loads(origin_warnings)
+                        except Exception:
+                            origin_warnings = []
+                    origin_had_warnings = candidate.get("candidate_classification") == "PASSED_WITH_WARNINGS"
                     database.save_autonomous_recommendation({
                         "job_id":              job_id,
                         "recommendation_type": "operator_live_signoff_required",
                         "candidate_id":        strategy_id,
                         "title":               f"Live sign-off required: {candidate.get('name', strategy_id[:8])}",
-                        "reason":              "Strategy passed all automated live-readiness checks",
-                        "data":                {"report_id": report.report_id, "overall_score": report.overall_score},
+                        "reason":              (
+                            "Strategy passed all automated live-readiness checks"
+                            + (
+                                f" — note: originally discovered with warnings ({'; '.join(origin_warnings)})"
+                                if origin_had_warnings else ""
+                            )
+                        ),
+                        "data": {
+                            "report_id":               report.report_id,
+                            "overall_score":           report.overall_score,
+                            "origin_had_warnings":     origin_had_warnings,
+                            "origin_warning_reasons":  origin_warnings,
+                        },
                         "status":              "pending",
                         "dry_run":             False,
                     })
@@ -2964,16 +2985,6 @@ class PipelineOrchestrator:
                 "suggested_action": checks[0]["suggested_action"] if checks else "Review rejection reasons manually.",
             })
 
-        for r in promo_ctx.get("would_review", []):
-            breakdown.append({
-                "strategy_name":    r.get("name"),
-                "strategy_id":      r.get("id"),
-                "stage":            "Human Review Required",
-                "reason":           r.get("reason", "PASSED_WITH_WARNINGS"),
-                "checks":           [],
-                "suggested_action": "Review filter warnings and manually approve or reject promotion.",
-            })
-
         for r in gate_ctx.get("would_fail", []):
             checks = r.get("checks", [])
             breakdown.append({
@@ -3059,6 +3070,7 @@ class PipelineOrchestrator:
             "candidates_selected":   sel_ctx.get("selected_count", 0),
             "candidates_skipped_duplicate": sel_ctx.get("skipped_duplicate", 0),
             "candidates_promoted":   promo_ctx.get("promoted", 0),
+            "candidates_flagged_with_warnings": promo_ctx.get("flagged", 0),
             "candidates_skipped":    promo_ctx.get("skipped", 0),
             "paper_sessions_stepped": pt_ctx.get("sessions_updated", 0),
             "paper_gate_passed":     gate_ctx.get("passed", 0),
