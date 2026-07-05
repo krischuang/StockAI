@@ -233,6 +233,61 @@ def list_strategies(status: str | None = Query(default=None)):
     return {"strategies": result, "total": len(result)}
 
 
+@quant_router.get("/candidates/registry")
+def list_candidate_registry(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=200),
+    include_failed_filter: bool = Query(default=False),
+):
+    """
+    Candidate-centric Registry view — the autonomous pipeline's
+    strategy_candidates joined with their strategy_lifecycles row.
+
+    Two statuses are returned deliberately rather than collapsed into one:
+    `status` (StrategyStatus — fine-grained pipeline stage: candidate/
+    backtesting/paper/IBKR paper states/live_ready) and `lifecycle_status`
+    (StrategyLifecycleState — coarser macro state: candidate/validating/
+    paper/shadow/active/watchlist/degraded/paused/retired/archived, driven by
+    AutonomousLifecycleManager). A strategy can be IB_PAPER_ACTIVE (status)
+    while still lifecycle-wise SHADOW — that's not a contradiction, both
+    facts are meaningful to an operator.
+    """
+    # Only apply the failed-filter exclusion when the caller isn't already
+    # asking for a specific status — an explicit ?status=FAILED_FILTER
+    # should still work.
+    candidates = database.get_strategy_candidates(
+        status=status, limit=limit,
+        passed_only=(status is None and not include_failed_filter),
+    )
+    lc_map = {lc["strategy_id"]: lc for lc in database.get_all_lifecycles()}
+
+    result = []
+    for c in candidates:
+        lc = lc_map.get(c["id"], {})
+        warnings = c.get("filter_warnings") or []
+        if isinstance(warnings, str):
+            try:
+                warnings = json.loads(warnings)
+            except (json.JSONDecodeError, TypeError):
+                warnings = []
+        result.append({
+            "id": c["id"],
+            "name": c.get("name"),
+            "universe": c.get("universe"),
+            "status": c.get("status"),
+            "lifecycle_status": lc.get("status"),
+            "has_warnings": c.get("candidate_classification") == "PASSED_WITH_WARNINGS",
+            "warning_reasons": warnings,
+            "sharpe": _safe_float(c.get("sharpe")),
+            "cagr": _safe_float(c.get("cagr")),
+            "max_drawdown": _safe_float(c.get("max_drawdown")),
+            "ranking_score": _safe_float(c.get("ranking_score")),
+            "created_at": c.get("created_at"),
+            "updated_at": lc.get("updated_at"),
+        })
+    return {"candidates": result, "total": len(result)}
+
+
 @quant_router.post("/strategies", status_code=201)
 def create_strategy(req: CreateStrategyRequest):
     params = dict(req.parameters)

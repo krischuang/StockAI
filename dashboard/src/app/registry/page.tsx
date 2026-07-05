@@ -6,6 +6,22 @@ const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
+interface CandidateEntry {
+  id: string
+  name: string
+  universe: string
+  status: string
+  lifecycle_status: string | null
+  has_warnings: boolean
+  warning_reasons: string[]
+  sharpe: number | null
+  cagr: number | null
+  max_drawdown: number | null
+  ranking_score: number | null
+  created_at: string
+  updated_at: string | null
+}
+
 interface Strategy {
   id: string
   name: string
@@ -77,6 +93,96 @@ const pct = (v: number | null | undefined) =>
 
 const fix2 = (v: number | null | undefined) =>
   v == null ? '—' : v.toFixed(2)
+
+// ─── Autonomous candidate stages ────────────────────────────────────────────────
+// A candidate carries two independent statuses on purpose: `status`
+// (StrategyStatus — fine pipeline stage) and `lifecycle_status`
+// (StrategyLifecycleState — coarse macro state, e.g. shadow/degraded/
+// paused/retired). displayStage() picks one column to group the kanban by;
+// both raw values still show on the card so nothing is hidden.
+
+const CANDIDATE_STAGES = [
+  { key: 'candidate',  label: 'Candidate',  color: 'border-gray-700 bg-gray-900/50' },
+  { key: 'paper',      label: 'Paper',      color: 'border-blue-800/60 bg-blue-950/20' },
+  { key: 'ibkr_paper', label: 'IBKR Paper', color: 'border-cyan-800/60 bg-cyan-950/20' },
+  { key: 'shadow',     label: 'Shadow',     color: 'border-indigo-800/60 bg-indigo-950/20' },
+  { key: 'live_ready', label: 'Live Ready', color: 'border-emerald-800/60 bg-emerald-950/20' },
+  { key: 'degraded',   label: 'Degraded',   color: 'border-red-800/60 bg-red-950/20' },
+  { key: 'paused',     label: 'Paused',     color: 'border-orange-800/60 bg-orange-950/20' },
+  { key: 'retired',    label: 'Retired',    color: 'border-gray-800 bg-gray-900/30' },
+]
+
+const CANDIDATE_BADGE: Record<string, string> = {
+  candidate: 'bg-gray-800 text-gray-400',
+  paper: 'bg-blue-900/60 text-blue-400',
+  ibkr_paper: 'bg-cyan-900/60 text-cyan-400',
+  shadow: 'bg-indigo-900/60 text-indigo-400',
+  live_ready: 'bg-emerald-900/60 text-emerald-400',
+  degraded: 'bg-red-900/60 text-red-400',
+  paused: 'bg-orange-900/60 text-orange-400',
+  retired: 'bg-gray-800 text-gray-600',
+}
+
+function candidateDisplayStage(c: CandidateEntry): string {
+  const lc = c.lifecycle_status
+  if (lc === 'retired' || lc === 'archived') return 'retired'
+  if (lc === 'degraded' || c.status === 'IB_PAPER_DEGRADED') return 'degraded'
+  if (lc === 'paused' || c.status === 'IB_PAPER_PAUSED') return 'paused'
+  if (c.status === 'LIVE_READY') return 'live_ready'
+  if (lc === 'shadow') return 'shadow'
+  if (c.status === 'IB_PAPER_ELIGIBLE' || c.status === 'IB_PAPER_ACTIVE') return 'ibkr_paper'
+  if (c.status === 'PAPER_TRADING' || lc === 'paper') return 'paper'
+  return 'candidate'
+}
+
+function CandidateCard({ c }: { c: CandidateEntry }) {
+  const stage = candidateDisplayStage(c)
+  return (
+    <div className="bg-gray-900 border border-gray-800 rounded-xl p-3 space-y-2.5">
+      <div>
+        <div className="flex items-start justify-between gap-1 mb-0.5">
+          <div className="font-medium text-white text-xs leading-tight min-w-0 break-words" title={c.name}>
+            {c.name.length > 28 ? c.name.slice(0, 26) + '…' : c.name}
+          </div>
+          {c.has_warnings && <span className="text-yellow-400 text-xs shrink-0" title={c.warning_reasons.join('; ')}>⚠</span>}
+        </div>
+        <div className="text-gray-600 text-[10px]">{c.universe}</div>
+      </div>
+
+      <div className="flex flex-wrap gap-1">
+        <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${CANDIDATE_BADGE[stage]}`}>
+          {c.status.replace(/_/g, ' ').toLowerCase()}
+        </span>
+        {c.lifecycle_status && (
+          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-800/80 text-gray-500">
+            lifecycle: {c.lifecycle_status}
+          </span>
+        )}
+      </div>
+
+      <div className="bg-gray-800/40 rounded-lg px-2.5 py-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-gray-500 text-[10px]">Sharpe</span>
+          <span className={`font-mono font-semibold text-xs ${c.sharpe == null ? 'text-gray-600' : c.sharpe >= 1 ? 'text-emerald-400' : c.sharpe >= 0 ? 'text-yellow-400' : 'text-red-400'}`}>
+            {fix2(c.sharpe)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-gray-500 text-[10px]">CAGR</span>
+          <span className={`font-mono font-semibold text-xs ${c.cagr == null ? 'text-gray-600' : c.cagr >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+            {pct(c.cagr)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-gray-500 text-[10px]">Max DD</span>
+          <span className={`font-mono font-semibold text-xs ${c.max_drawdown == null ? 'text-gray-600' : c.max_drawdown <= -0.2 ? 'text-red-400' : 'text-yellow-400'}`}>
+            {c.max_drawdown != null ? `${(c.max_drawdown * 100).toFixed(1)}%` : '—'}
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 // ─── Strategy Card ────────────────────────────────────────────────────────────
 
@@ -196,18 +302,20 @@ function StrategyCard({
 
 export default function RegistryPage() {
   const [strategies, setStrategies] = useState<Strategy[]>([])
+  const [candidates, setCandidates] = useState<CandidateEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [filterStatus, setFilterStatus] = useState<string>('all')
-  const [viewMode, setViewMode] = useState<'pipeline' | 'table'>('pipeline')
+  const [viewMode, setViewMode] = useState<'autonomous' | 'pipeline' | 'table'>('autonomous')
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await fetch(`${API}/api/quant/strategies`)
-      if (res.ok) {
-        const d = await res.json()
-        setStrategies(d.strategies ?? [])
-      }
+      const [stratRes, candRes] = await Promise.all([
+        fetch(`${API}/api/quant/strategies`),
+        fetch(`${API}/api/quant/candidates/registry`),
+      ])
+      if (stratRes.ok) setStrategies((await stratRes.json()).strategies ?? [])
+      if (candRes.ok) setCandidates((await candRes.json()).candidates ?? [])
     } catch { /* ignore */ } finally {
       setLoading(false)
     }
@@ -239,22 +347,30 @@ export default function RegistryPage() {
         <div>
           <h1 className="text-2xl font-bold">Strategy Registry</h1>
           <p className="text-gray-500 text-sm mt-0.5">
-            Manage the full alpha lifecycle from research to live deployment
+            {viewMode === 'autonomous'
+              ? 'Autonomous candidates — Candidate → Paper → IBKR Paper → Shadow → Live Ready → Degraded / Paused / Retired'
+              : 'Manually promoted strategies — research to live deployment'}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <div className="flex bg-gray-900 border border-gray-800 rounded-lg p-0.5">
             <button
+              onClick={() => setViewMode('autonomous')}
+              className={`px-3 py-1.5 rounded text-xs transition-colors ${viewMode === 'autonomous' ? 'bg-blue-600 text-white' : 'text-gray-500 hover:text-white'}`}
+            >
+              Autonomous ({candidates.length})
+            </button>
+            <button
               onClick={() => setViewMode('pipeline')}
               className={`px-3 py-1.5 rounded text-xs transition-colors ${viewMode === 'pipeline' ? 'bg-blue-600 text-white' : 'text-gray-500 hover:text-white'}`}
             >
-              Pipeline
+              Manual — Pipeline
             </button>
             <button
               onClick={() => setViewMode('table')}
               className={`px-3 py-1.5 rounded text-xs transition-colors ${viewMode === 'table' ? 'bg-blue-600 text-white' : 'text-gray-500 hover:text-white'}`}
             >
-              Table
+              Manual — Table
             </button>
           </div>
         </div>
@@ -263,6 +379,28 @@ export default function RegistryPage() {
       {loading && (
         <div className="flex items-center gap-2 text-gray-600 py-16">
           <span className="animate-spin">⟳</span> Loading strategies…
+        </div>
+      )}
+
+      {!loading && viewMode === 'autonomous' && (
+        <div className="overflow-x-auto pb-2">
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(8, minmax(168px, 1fr))', minWidth: '1344px' }}>
+            {CANDIDATE_STAGES.map(stage => {
+              const inStage = candidates.filter(c => candidateDisplayStage(c) === stage.key)
+              return (
+                <div key={stage.key} className={`border rounded-xl p-3 ${stage.color}`}>
+                  <div className="flex items-center justify-between mb-3">
+                    <span className="text-xs font-medium text-gray-400 uppercase tracking-wide">{stage.label}</span>
+                    <span className="bg-gray-800 text-gray-400 text-xs rounded-full px-1.5 py-0.5 font-mono">{inStage.length}</span>
+                  </div>
+                  <div className="space-y-2">
+                    {inStage.map(c => <CandidateCard key={c.id} c={c} />)}
+                    {inStage.length === 0 && <div className="text-gray-700 text-xs text-center py-4">Empty</div>}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         </div>
       )}
 
