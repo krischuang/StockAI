@@ -2313,6 +2313,42 @@ async def stream_stock_price(symbol: str):
     )
 
 
+def _safe_val(v) -> float | None:
+    return None if (v is None or math.isnan(float(v))) else round(float(v), 4)
+
+
+def _add_price_indicators(df, include_vwap: bool):
+    """Add SMA20/50, EMA9, and (optionally) VWAP columns to an OHLCV frame.
+
+    Shared by the intraday and history endpoints so the indicator math is
+    defined in exactly one place.
+    """
+    close = df["Close"]
+    df["sma20"] = close.rolling(20).mean()
+    df["sma50"] = close.rolling(50).mean()
+    df["ema9"] = close.ewm(span=9, adjust=False).mean()
+    if include_vwap:
+        typical = (df["High"] + df["Low"] + df["Close"]) / 3
+        df["vwap"] = (typical * df["Volume"]).cumsum() / df["Volume"].cumsum()
+    return df
+
+
+def _bars_from_df(df, include_vwap: bool, time_slice: int):
+    bars = []
+    for ts, row in df.iterrows():
+        bar = {
+            "time": str(ts)[:time_slice],
+            "price": round(float(row["Close"]), 4),
+            "sma20": _safe_val(row["sma20"]),
+            "sma50": _safe_val(row["sma50"]),
+            "ema9":  _safe_val(row["ema9"]),
+        }
+        if include_vwap:
+            bar["vwap"] = _safe_val(row["vwap"])
+        bars.append(bar)
+    return bars
+
+
 @app.get("/api/stock/intraday")
 def get_intraday(symbol: str):
     """1-minute OHLCV bars for today with SMA20/50, EMA9, and VWAP overlays."""
@@ -2322,27 +2358,55 @@ def get_intraday(symbol: str):
         if df.empty:
             return {"symbol": sym, "bars": []}
 
-        close = df["Close"]
-        df["sma20"] = close.rolling(20).mean()
-        df["sma50"] = close.rolling(50).mean()
-        df["ema9"] = close.ewm(span=9, adjust=False).mean()
-        typical = (df["High"] + df["Low"] + df["Close"]) / 3
-        df["vwap"] = (typical * df["Volume"]).cumsum() / df["Volume"].cumsum()
-
-        def _val(v) -> float | None:
-            import math
-            return None if (v is None or math.isnan(float(v))) else round(float(v), 4)
-
-        bars = []
-        for ts, row in df.iterrows():
-            bars.append({
-                "time": str(ts)[:16],
-                "price": round(float(row["Close"]), 4),
-                "sma20": _val(row["sma20"]),
-                "sma50": _val(row["sma50"]),
-                "ema9":  _val(row["ema9"]),
-                "vwap":  _val(row["vwap"]),
-            })
+        df = _add_price_indicators(df, include_vwap=True)
+        bars = _bars_from_df(df, include_vwap=True, time_slice=16)
         return {"symbol": sym, "bars": bars}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# (period, interval) per timeframe — daily granularity up to 5Y, weekly for MAX
+# to keep the payload responsive over multi-decade histories.
+_HISTORY_TIMEFRAMES = {
+    "1W":  ("5d",  "1d"),
+    "1M":  ("1mo", "1d"),
+    "3M":  ("3mo", "1d"),
+    "6M":  ("6mo", "1d"),
+    "1Y":  ("1y",  "1d"),
+    "5Y":  ("5y",  "1d"),
+    "MAX": ("max", "1wk"),
+}
+
+
+@app.get("/api/stock/history")
+def get_stock_history(symbol: str, timeframe: str):
+    """Daily/weekly OHLCV bars for a longer-range timeframe with SMA20/50 and EMA9 overlays.
+
+    VWAP is intentionally omitted — it's only meaningful within a single session.
+    """
+    sym = symbol.upper().strip()
+    tf = timeframe.upper().strip()
+    if tf not in _HISTORY_TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Unknown timeframe: {timeframe}")
+
+    cache_key = f"stock_history:{sym}:{tf}"
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+
+    period, interval = _HISTORY_TIMEFRAMES[tf]
+    try:
+        df = yf.Ticker(sym).history(period=period, interval=interval)
+        if df.empty and period != "max":
+            # Fall back to the broadest available range at the same resolution
+            df = yf.Ticker(sym).history(period="max", interval=interval)
+        if df.empty:
+            return {"symbol": sym, "timeframe": tf, "bars": []}
+
+        df = _add_price_indicators(df, include_vwap=False)
+        bars = _bars_from_df(df, include_vwap=False, time_slice=10)
+        result = {"symbol": sym, "timeframe": tf, "bars": bars}
+        cache.set(cache_key, result, ttl=300)
+        return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
