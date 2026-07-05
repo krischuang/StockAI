@@ -194,7 +194,7 @@ def regime_active_strategies() -> dict:
         detector = RegimeDetector()
         regime = detector.detect()
         regime_router = RegimeRouter()
-        routing = regime_router.get_routing(regime.regime_type)
+        routing = regime_router.get_routing(regime.regime)
         return {
             "current_regime": regime.to_dict(),
             "routing": routing.__dict__ if hasattr(routing, "__dict__") else str(routing),
