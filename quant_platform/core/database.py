@@ -231,19 +231,11 @@ def _upgrade_schema_v3(conn: sqlite3.Connection) -> None:
 
 
 def _upgrade_schema_v2(conn: sqlite3.Connection) -> None:
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS strategy_lifecycle_history (
-            id              TEXT PRIMARY KEY,
-            strategy_id     TEXT NOT NULL,
-            from_status     TEXT NOT NULL,
-            to_status       TEXT NOT NULL,
-            reason          TEXT,
-            transitioned_by TEXT NOT NULL DEFAULT 'system',
-            transitioned_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_lchistory_strategy
-            ON strategy_lifecycle_history(strategy_id, transitioned_at);
-    """)
+    """No-op — this used to create strategy_lifecycle_history, which was
+    superseded by lifecycle_transitions (see _upgrade_schema_p3) before any
+    live code path ever wrote to it. Kept as a no-op rather than removed so
+    the init() registration list doesn't need to change.
+    """
 
 
 # ── Strategies ────────────────────────────────────────────────────────────────
@@ -459,26 +451,6 @@ def save_trade(symbol: str, side: str, quantity: float, price: float,
 def _upgrade_schema(conn: sqlite3.Connection) -> None:
     """Additive migrations — safe to run on every startup."""
     conn.executescript("""
-        CREATE TABLE IF NOT EXISTS strategy_lifecycle (
-            strategy_id      TEXT PRIMARY KEY,
-            status           TEXT NOT NULL DEFAULT 'research',
-            approval_state   TEXT NOT NULL DEFAULT 'pending',
-            allocation_pct   REAL NOT NULL DEFAULT 0.0,
-            risk_budget_daily REAL NOT NULL DEFAULT 0.0,
-            max_drawdown_pct REAL NOT NULL DEFAULT 0.15,
-            min_sharpe       REAL NOT NULL DEFAULT 0.50,
-            max_consecutive_losses INTEGER NOT NULL DEFAULT 10,
-            paper_start_date TEXT,
-            paper_end_date   TEXT,
-            live_start_date  TEXT,
-            paused_at        TEXT,
-            paused_reason    TEXT,
-            retired_at       TEXT,
-            notes            TEXT,
-            created_at       TEXT NOT NULL,
-            updated_at       TEXT NOT NULL
-        );
-
         CREATE TABLE IF NOT EXISTS strategy_daily_pnl (
             strategy_id TEXT NOT NULL,
             date        TEXT NOT NULL,
@@ -567,7 +539,6 @@ def _upgrade_schema(conn: sqlite3.Connection) -> None:
             report_json     TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_lifecycle_status ON strategy_lifecycle(status);
         CREATE INDEX IF NOT EXISTS idx_daily_pnl_date  ON strategy_daily_pnl(date);
         CREATE INDEX IF NOT EXISTS idx_paper_runs      ON paper_trading_runs(strategy_id, status);
 
@@ -644,55 +615,6 @@ def _upgrade_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_paper_equity_session    ON paper_equity_history(session_id, date);
         CREATE INDEX IF NOT EXISTS idx_scanner_runs_at         ON scanner_runs(run_at);
     """)
-
-
-# ── Strategy lifecycle ────────────────────────────────────────────────────────
-
-def upsert_lifecycle(strategy_id: str, **fields) -> None:
-    now = now_syd_iso()
-    with _connect() as conn:
-        existing = conn.execute(
-            "SELECT strategy_id FROM strategy_lifecycle WHERE strategy_id=?", (strategy_id,)
-        ).fetchone()
-        if existing:
-            set_clause = ", ".join(f"{k}=?" for k in fields)
-            vals = list(fields.values()) + [now, strategy_id]
-            conn.execute(
-                f"UPDATE strategy_lifecycle SET {set_clause}, updated_at=? WHERE strategy_id=?", vals
-            )
-        else:
-            fields.setdefault("status", "research")
-            fields.setdefault("approval_state", "pending")
-            fields.setdefault("allocation_pct", 0.0)
-            fields.setdefault("risk_budget_daily", 0.0)
-            fields.setdefault("max_drawdown_pct", 0.15)
-            fields.setdefault("min_sharpe", 0.50)
-            fields.setdefault("max_consecutive_losses", 10)
-            cols = ["strategy_id"] + list(fields.keys()) + ["created_at", "updated_at"]
-            vals = [strategy_id] + list(fields.values()) + [now, now]
-            placeholders = ", ".join("?" * len(cols))
-            conn.execute(
-                f"INSERT INTO strategy_lifecycle ({', '.join(cols)}) VALUES ({placeholders})", vals
-            )
-
-
-def get_lifecycle(strategy_id: str) -> dict | None:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM strategy_lifecycle WHERE strategy_id=?", (strategy_id,)
-        ).fetchone()
-    return dict(row) if row else None
-
-
-def get_all_lifecycles(status: str | None = None) -> list[dict]:
-    with _connect() as conn:
-        if status:
-            rows = conn.execute(
-                "SELECT * FROM strategy_lifecycle WHERE status=?", (status,)
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM strategy_lifecycle").fetchall()
-    return [dict(r) for r in rows]
 
 
 def save_strategy_pnl(strategy_id: str, date: str, pnl: float, pnl_pct: float,
@@ -971,38 +893,29 @@ def get_paper_trades(session_id: str, limit: int = 500) -> list[dict]:
 
 
 # ── Strategy lifecycle history ────────────────────────────────────────────────
-
-def log_lifecycle_transition(strategy_id: str, from_status: str, to_status: str,
-                              reason: str = "", by: str = "system") -> None:
-    tid = str(uuid.uuid4())
-    with _connect() as conn:
-        conn.execute(
-            """INSERT INTO strategy_lifecycle_history
-               (id, strategy_id, from_status, to_status, reason, transitioned_by, transitioned_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (tid, strategy_id, from_status, to_status, reason, by,
-             now_syd_iso()),
-        )
-
+# log_lifecycle_transition() lives further down (Phase 3 section) writing to
+# the canonical `lifecycle_transitions` table — this used to be a second,
+# dead definition writing to an unread table. get_recent_transitions() below
+# was still querying that dead table (real bug: the Dashboard's "Recent
+# Transitions" panel was always empty), so it's fixed to read from
+# lifecycle_transitions instead, with a name lookup across both the manual
+# `strategies` table and autonomous `strategy_candidates`.
 
 def get_recent_transitions(strategy_id: str | None = None, limit: int = 20) -> list[dict]:
+    where = "WHERE h.strategy_id = ?" if strategy_id else ""
+    params: list = [strategy_id] if strategy_id else []
     with _connect() as conn:
-        if strategy_id:
-            rows = conn.execute(
-                """SELECT h.*, s.name AS strategy_name
-                   FROM strategy_lifecycle_history h
-                   LEFT JOIN strategies s ON s.id = h.strategy_id
-                   WHERE h.strategy_id = ? ORDER BY h.transitioned_at DESC LIMIT ?""",
-                (strategy_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT h.*, s.name AS strategy_name
-                   FROM strategy_lifecycle_history h
-                   LEFT JOIN strategies s ON s.id = h.strategy_id
-                   ORDER BY h.transitioned_at DESC LIMIT ?""",
-                (limit,),
-            ).fetchall()
+        rows = conn.execute(
+            f"""SELECT CAST(h.id AS TEXT) AS id, h.strategy_id, h.from_status, h.to_status,
+                       h.reason, h.triggered_by AS transitioned_by, h.occurred_at AS transitioned_at,
+                       COALESCE(s.name, sc.name) AS strategy_name
+                FROM lifecycle_transitions h
+                LEFT JOIN strategies s ON s.id = h.strategy_id
+                LEFT JOIN strategy_candidates sc ON sc.id = h.strategy_id
+                {where}
+                ORDER BY h.occurred_at DESC LIMIT ?""",
+            params + [limit],
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -2349,25 +2262,36 @@ def save_implementation_proposal(proposal: dict) -> None:
 # Strategy lifecycle ---
 
 def upsert_lifecycle(strategy_id: str, status: str, **kwargs) -> None:
+    """Any extra kwargs (allocation_pct, max_drawdown_pct, min_sharpe,
+    max_consecutive_losses, paper_start_date, paused_reason, etc. — the
+    governance-config fields StrategyGovernor tracks) are merged into the
+    `config` JSON column rather than dropped, so get_lifecycle() can hand
+    them back to callers like StrategyGovernor._load_state().
+    """
     now = now_syd_iso()
     with _connect() as conn:
-        existing = conn.execute(
-            "SELECT strategy_id FROM strategy_lifecycles WHERE strategy_id=?",
+        row = conn.execute(
+            "SELECT config FROM strategy_lifecycles WHERE strategy_id=?",
             (strategy_id,),
         ).fetchone()
-        if existing:
+        if row is not None:
+            try:
+                existing_config = json.loads(row["config"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                existing_config = {}
+            existing_config.update(kwargs)
             conn.execute(
                 """UPDATE strategy_lifecycles
-                   SET status=?, updated_at=?, days_in_state=0
+                   SET status=?, updated_at=?, days_in_state=0, config=?
                    WHERE strategy_id=?""",
-                (status, now, strategy_id),
+                (status, now, json.dumps(existing_config), strategy_id),
             )
         else:
             conn.execute(
                 """INSERT INTO strategy_lifecycles
-                   (strategy_id, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?)""",
-                (strategy_id, status, now, now),
+                   (strategy_id, status, created_at, updated_at, config)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (strategy_id, status, now, now, json.dumps(kwargs)),
             )
 
 
@@ -2377,7 +2301,20 @@ def get_lifecycle(strategy_id: str) -> dict | None:
             "SELECT * FROM strategy_lifecycles WHERE strategy_id=?",
             (strategy_id,),
         ).fetchone()
-        return _row_to_dict(row) if row else None
+        if row is None:
+            return None
+        return _flatten_lifecycle_config(_row_to_dict(row))
+
+
+def _flatten_lifecycle_config(d: dict) -> dict:
+    config = d.pop("config", None) or {}
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except (json.JSONDecodeError, TypeError):
+            config = {}
+    # Real columns win on name collision (shouldn't happen in practice).
+    return {**config, **d}
 
 
 def get_all_lifecycles(status: str | None = None) -> list[dict]:
@@ -2391,7 +2328,7 @@ def get_all_lifecycles(status: str | None = None) -> list[dict]:
             rows = conn.execute(
                 "SELECT * FROM strategy_lifecycles ORDER BY updated_at DESC"
             ).fetchall()
-        return [_row_to_dict(r) for r in rows]
+        return [_flatten_lifecycle_config(_row_to_dict(r)) for r in rows]
 
 
 def log_lifecycle_transition(strategy_id: str, from_status: str,

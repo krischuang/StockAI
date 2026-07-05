@@ -132,7 +132,7 @@ class StrategyGovernor:
             from_status="",
             to_status=StrategyStatus.RESEARCH.value,
             reason="Promoted from Alpha Generator",
-            by="alpha_gen",
+            triggered_by="alpha_gen",
         )
         logger.info("Registered strategy %s (%s)", name, strategy_id)
         return self._load_state(strategy_id)
@@ -171,7 +171,7 @@ class StrategyGovernor:
             from_status=current.value,
             to_status=to_status.value,
             reason=reason,
-            by=by,
+            triggered_by=by,
         )
         database.update_strategy_status(strategy_id, to_status.value)
         logger.info("Strategy %s: %s → %s  (%s, by=%s)",
