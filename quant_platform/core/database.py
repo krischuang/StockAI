@@ -43,6 +43,10 @@ def init(path: str | Path) -> None:
         _upgrade_schema_ibkr_paper_v1(conn)
         _upgrade_schema_profitability_v1(conn)
         _upgrade_schema_portfolio_risk_v1(conn)
+        _upgrade_schema_alpha_gen_v1(conn)
+        _upgrade_schema_governance_v1(conn)
+        _upgrade_schema_ibkr_oms_v1(conn)
+        _upgrade_schema_ibkr_gateway_health_v1(conn)
 
 
 @contextmanager
@@ -4500,6 +4504,87 @@ def _upgrade_schema_portfolio_risk_v1(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_portfolio_equity_date
             ON portfolio_equity_snapshots(trading_date DESC);
+    """)
+
+
+def _upgrade_schema_alpha_gen_v1(conn: sqlite3.Connection) -> None:
+    """
+    Research Pipeline dashboard — per-stage funnel counts on alpha_gen_jobs
+    (structure / signal quality / backtest / walk-forward / overfitting) so
+    the pipeline-stage visualisation reflects what AlphaValidationPipeline
+    actually did, plus per-candidate stage outcomes and a promotion timestamp.
+    """
+    for col, defn in (
+        ("n_structure_passed",   "INTEGER NOT NULL DEFAULT 0"),
+        ("n_signal_passed",      "INTEGER NOT NULL DEFAULT 0"),
+        ("n_backtest_passed",    "INTEGER NOT NULL DEFAULT 0"),
+        ("n_walkforward_passed", "INTEGER NOT NULL DEFAULT 0"),
+        ("n_overfitting_passed", "INTEGER NOT NULL DEFAULT 0"),
+        ("runtime_seconds",      "REAL"),
+    ):
+        _add_column_if_missing(conn, "alpha_gen_jobs", col, defn)
+
+    _add_column_if_missing(conn, "alpha_candidates", "stages",      "TEXT")
+    _add_column_if_missing(conn, "alpha_candidates", "promoted_at", "TEXT")
+
+
+def _upgrade_schema_governance_v1(conn: sqlite3.Connection) -> None:
+    """`strategy_lifecycles` gains a `config` JSON column so upsert_lifecycle()
+    can actually persist the governance fields StrategyGovernor tracks
+    (allocation_pct, max_drawdown_pct, min_sharpe, max_consecutive_losses,
+    paper_start_date, paused_reason, ...) — these were being silently dropped
+    because the table's original column set only covered status/metrics.
+    """
+    _add_column_if_missing(conn, "strategy_lifecycles", "config", "TEXT NOT NULL DEFAULT '{}'")
+
+
+def _upgrade_schema_ibkr_oms_v1(conn: sqlite3.Connection) -> None:
+    """Partial-fill tracking + cancellation state for ibkr_paper_orders.
+
+    run_sync() previously inferred "filled" purely from an order's absence in
+    get_open_orders(), which can't distinguish a real fill from a cancel or a
+    partial fill. These columns let it persist the broker's actual reported
+    fill state instead of guessing.
+    """
+    for col, defn in (
+        ("filled_quantity", "REAL"),
+        ("avg_fill_price",  "REAL"),
+        ("commission",      "REAL"),
+        ("updated_at",      "TEXT"),
+    ):
+        _add_column_if_missing(conn, "ibkr_paper_orders", col, defn)
+
+    # execution_audit already carries commission nested inside the
+    # cost_breakdown JSON blob; promote fill-level fields to top-level
+    # columns too so it can double as a queryable fill ledger without a new
+    # table.
+    for col, defn in (
+        ("filled_quantity", "REAL"),
+        ("avg_fill_price",  "REAL"),
+        ("commission",      "REAL"),
+    ):
+        _add_column_if_missing(conn, "execution_audit", col, defn)
+
+
+def _upgrade_schema_ibkr_gateway_health_v1(conn: sqlite3.Connection) -> None:
+    """Persisted IBKR gateway health snapshots — supervisor state that
+    previously existed only in-memory (TWS client's reconnect state machine)
+    and was lost on every process restart, with nothing surfaced to an
+    operator when the gateway degrades.
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ibkr_gateway_health_snapshots (
+            id                          TEXT PRIMARY KEY,
+            snapshot_at                 TEXT NOT NULL,
+            transport                   TEXT NOT NULL DEFAULT '',
+            reachable                   INTEGER NOT NULL DEFAULT 0,
+            authenticated               INTEGER NOT NULL DEFAULT 0,
+            reconnect_attempts          INTEGER,
+            order_submission_available  INTEGER NOT NULL DEFAULT 0,
+            error                       TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_ibkr_gateway_health_ts
+            ON ibkr_gateway_health_snapshots(snapshot_at DESC);
     """)
 
 
