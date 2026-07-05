@@ -1,7 +1,8 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
 import {
   Area,
   CartesianGrid,
@@ -13,6 +14,9 @@ import {
   YAxis,
 } from 'recharts'
 import { formatSydneyTime, sydneyMinuteBucket } from '@/lib/datetime'
+import { GroupTabs } from '@/components/GroupTabs'
+import { WATCHLIST_TABS } from '@/lib/navGroups'
+import { loadPinned, savePinned } from '@/lib/watchlist'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -44,6 +48,13 @@ interface Indicator {
   dash?: string
 }
 
+type Timeframe = 'intraday' | '1W' | '1M' | '3M' | '6M' | '1Y' | '5Y' | 'MAX'
+
+interface TimeframeOption {
+  key: Timeframe
+  label: string
+}
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const INDICATORS: Indicator[] = [
@@ -53,8 +64,21 @@ const INDICATORS: Indicator[] = [
   { key: 'vwap',  label: 'VWAP',   color: '#fb923c', dash: '4 2' },
 ]
 
+const TIMEFRAMES: TimeframeOption[] = [
+  { key: 'intraday', label: 'Intraday' },
+  { key: '1W',  label: '1W' },
+  { key: '1M',  label: '1M' },
+  { key: '3M',  label: '3M' },
+  { key: '6M',  label: '6M' },
+  { key: '1Y',  label: '1Y' },
+  { key: '5Y',  label: '5Y' },
+  { key: 'MAX', label: 'MAX' },
+]
+
+// Only intraday bars carry a same-session VWAP — hide it everywhere else.
+const isIntraday = (tf: Timeframe) => tf === 'intraday'
+
 const BACKEND = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
-const LS_KEY  = 'pinned_stocks'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -62,15 +86,6 @@ const usd = (v: number) =>
   new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 }).format(v)
 
 const pct = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
-
-function loadPinned(): string[] {
-  if (typeof window === 'undefined') return []
-  try { return JSON.parse(localStorage.getItem(LS_KEY) ?? '[]') } catch { return [] }
-}
-
-function savePinned(symbols: string[]) {
-  localStorage.setItem(LS_KEY, JSON.stringify(symbols))
-}
 
 function tickColor(tick: Tick | undefined): string {
   if (!tick) return '#6b7280'
@@ -80,6 +95,16 @@ function tickColor(tick: Tick | undefined): string {
 function tickColorClass(tick: Tick | undefined): string {
   if (!tick) return 'text-gray-500'
   return tick.change >= 0 ? 'text-emerald-400' : 'text-red-400'
+}
+
+// Bar.time is "HH:MM"-sliceable ISO for intraday, or a plain "YYYY-MM-DD" date otherwise.
+function formatBarLabel(time: string, tf: Timeframe, short: boolean): string {
+  if (isIntraday(tf)) return time.slice(11, 16)
+  const d = new Date(time)
+  if (isNaN(d.getTime())) return time
+  if (short && (tf === '5Y' || tf === 'MAX')) return d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+  if (short) return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 // ─── Sparkline ────────────────────────────────────────────────────────────────
@@ -195,20 +220,24 @@ function ChartTooltip({
   label,
   activeIndicators,
   accentColor,
+  timeframe,
 }: {
   active?: boolean
   payload?: TooltipEntry[]
   label?: string
   activeIndicators: Set<IndicatorKey>
   accentColor: string
+  timeframe: Timeframe
 }) {
   if (!active || !payload?.length) return null
-  const time = label ? label.slice(11, 16) : ''
+  const time = label ? formatBarLabel(label, timeframe, false) : ''
   const priceEntry = payload.find((p) => p.dataKey === 'price')
-  const indicatorEntries = INDICATORS.filter((ind) => activeIndicators.has(ind.key)).map((ind) => ({
-    ...ind,
-    value: payload.find((p) => p.dataKey === ind.key)?.value ?? null,
-  }))
+  const indicatorEntries = INDICATORS
+    .filter((ind) => (ind.key !== 'vwap' || isIntraday(timeframe)) && activeIndicators.has(ind.key))
+    .map((ind) => ({
+      ...ind,
+      value: payload.find((p) => p.dataKey === ind.key)?.value ?? null,
+    }))
   return (
     <div className="bg-gray-900 border border-gray-700 rounded-lg p-3 text-xs shadow-xl min-w-[140px]">
       <div className="text-gray-400 mb-2 font-medium">{time}</div>
@@ -263,9 +292,39 @@ function IndicatorToggle({
   )
 }
 
+// ─── Timeframe selector ───────────────────────────────────────────────────────
+
+function TimeframeSelector({
+  value,
+  onChange,
+}: {
+  value: Timeframe
+  onChange: (tf: Timeframe) => void
+}) {
+  return (
+    <div className="flex gap-1 overflow-x-auto -mx-1 px-1 pb-0.5" style={{ scrollbarWidth: 'none' }}>
+      {TIMEFRAMES.map((tf) => (
+        <button
+          key={tf.key}
+          onClick={() => onChange(tf.key)}
+          className={`shrink-0 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+            value === tf.key
+              ? 'bg-gray-700 text-white'
+              : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800/60'
+          }`}
+        >
+          {tf.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
-export default function StocksPage() {
+function StocksPageInner() {
+  const searchParams = useSearchParams()
+
   // ── Watchlist state ──────────────────────────────────────────────────────────
   const [pinnedSymbols, setPinnedSymbols] = useState<string[]>([])
   const [ticks,         setTicks]         = useState<Record<string, Tick>>({})
@@ -277,15 +336,19 @@ export default function StocksPage() {
 
   // ── Chart state ──────────────────────────────────────────────────────────────
   const [selectedSymbol,   setSelectedSymbol]   = useState<string | null>(null)
+  const [timeframe,        setTimeframe]        = useState<Timeframe>('intraday')
   const [bars,             setBars]             = useState<Bar[]>([])
   const [loadingChart,     setLoadingChart]     = useState(false)
+  const [chartError,       setChartError]       = useState<string | null>(null)
   const [activeIndicators, setActiveIndicators] = useState<Set<IndicatorKey>>(
     new Set(['sma20', 'ema9', 'vwap']),
   )
 
   // ── Refs ─────────────────────────────────────────────────────────────────────
-  const esMapRef       = useRef<Record<string, EventSource>>({})
+  const esMapRef         = useRef<Record<string, EventSource>>({})
   const chartIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const barsCacheRef     = useRef<Map<string, Bar[]>>(new Map())
+  const fetchSeqRef      = useRef(0)
 
   // ── SSE management ───────────────────────────────────────────────────────────
   const openSSE = useCallback((sym: string) => {
@@ -356,31 +419,67 @@ export default function StocksPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // ── Intraday fetch ────────────────────────────────────────────────────────────
-  const fetchIntraday = useCallback(async (sym: string, showLoader = false) => {
-    if (showLoader) { setLoadingChart(true); setBars([]) }
+  // ── Deep-link support: /stocks?symbol=X pins and opens that symbol ───────────
+  useEffect(() => {
+    const sym = searchParams.get('symbol')?.toUpperCase().trim()
+    if (sym) {
+      pin(sym)
+      setSelectedSymbol(sym)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams])
+
+  // ── Chart data fetch — cached per symbol+timeframe so re-selecting a
+  //    previously loaded timeframe is instant and avoids a redundant request ───
+  const loadChart = useCallback(async (sym: string, tf: Timeframe, opts: { refresh?: boolean } = {}) => {
+    const cacheKey = `${sym}:${tf}`
+    const cached = barsCacheRef.current.get(cacheKey)
+    if (cached && !opts.refresh) {
+      setBars(cached)
+      setChartError(null)
+      return
+    }
+    const seq = ++fetchSeqRef.current
+    if (!cached) { setLoadingChart(true); setBars([]); setChartError(null) }
     try {
-      const res  = await fetch(`${BACKEND}/api/stock/intraday?symbol=${sym}`)
+      const url = isIntraday(tf)
+        ? `${BACKEND}/api/stock/intraday?symbol=${sym}`
+        : `${BACKEND}/api/stock/history?symbol=${sym}&timeframe=${tf}`
+      const res  = await fetch(url)
+      if (seq !== fetchSeqRef.current) return // superseded by a newer request
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
-      setBars(data.bars ?? [])
-    } catch { /* keep existing bars */ } finally {
-      if (showLoader) setLoadingChart(false)
+      const nextBars: Bar[] = data.bars ?? []
+      barsCacheRef.current.set(cacheKey, nextBars)
+      setBars(nextBars)
+      setChartError(null)
+    } catch {
+      if (seq !== fetchSeqRef.current) return
+      if (!cached) { setBars([]); setChartError('Historical data unavailable') }
+      // else: keep showing the last cached bars for a failed background refresh
+    } finally {
+      if (seq === fetchSeqRef.current) setLoadingChart(false)
     }
   }, [])
 
-  // ── When selected symbol changes → fetch chart + start 60 s refresh ──────────
+  // ── When symbol/timeframe changes → load chart; intraday also gets a 60s poll ─
   useEffect(() => {
     if (chartIntervalRef.current) clearInterval(chartIntervalRef.current)
-    if (!selectedSymbol) { setBars([]); return }
-    fetchIntraday(selectedSymbol, true)
-    chartIntervalRef.current = setInterval(() => fetchIntraday(selectedSymbol), 60_000)
+    if (!selectedSymbol) { setBars([]); setChartError(null); return }
+    loadChart(selectedSymbol, timeframe)
+    if (isIntraday(timeframe)) {
+      chartIntervalRef.current = setInterval(
+        () => loadChart(selectedSymbol, timeframe, { refresh: true }),
+        60_000,
+      )
+    }
     return () => { if (chartIntervalRef.current) clearInterval(chartIntervalRef.current) }
-  }, [selectedSymbol, fetchIntraday])
+  }, [selectedSymbol, timeframe, loadChart])
 
-  // ── Patch last bar on every tick for the selected symbol ──────────────────────
+  // ── Patch last bar on every tick for the selected symbol (intraday only) ─────
   const selectedTick = selectedSymbol ? ticks[selectedSymbol] : undefined
   useEffect(() => {
-    if (!selectedTick || selectedTick.error) return
+    if (!isIntraday(timeframe) || !selectedTick || selectedTick.error) return
     setBars((prev) => {
       if (!prev.length) return prev
       const minute = sydneyMinuteBucket()
@@ -389,7 +488,7 @@ export default function StocksPage() {
       return [...prev, { time: minute, price: selectedTick.price }]
     })
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTick?.price, selectedTick?.timestamp])
+  }, [selectedTick?.price, selectedTick?.timestamp, timeframe])
 
   // ── Search form ───────────────────────────────────────────────────────────────
   const handleSubmit = (e: React.FormEvent) => {
@@ -426,6 +525,7 @@ export default function StocksPage() {
   // ── Render ────────────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-gray-950 text-gray-100 p-4 md:p-6 space-y-5">
+      <GroupTabs tabs={WATCHLIST_TABS} />
 
       {/* ── Header ── */}
       <div className="flex items-center gap-3">
@@ -524,12 +624,16 @@ export default function StocksPage() {
 
           {/* Chart */}
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
+            <div className="mb-3">
+              <TimeframeSelector value={timeframe} onChange={setTimeframe} />
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <h2 className="text-xs text-gray-500 uppercase tracking-wider font-medium">
-                Intraday — {selectedSymbol}
+                {TIMEFRAMES.find((t) => t.key === timeframe)?.label} — {selectedSymbol}
               </h2>
               <div className="flex flex-wrap items-center gap-2">
-                {INDICATORS.map((ind) => (
+                {INDICATORS.filter((ind) => ind.key !== 'vwap' || isIntraday(timeframe)).map((ind) => (
                   <IndicatorToggle
                     key={ind.key}
                     indicator={ind}
@@ -543,6 +647,10 @@ export default function StocksPage() {
             {loadingChart ? (
               <div className="h-56 flex items-center justify-center text-gray-600 text-sm animate-pulse">
                 Loading chart…
+              </div>
+            ) : chartError ? (
+              <div className="h-56 flex items-center justify-center text-gray-600 text-sm">
+                {chartError}
               </div>
             ) : bars.length > 0 ? (
               <ResponsiveContainer width="100%" height={260}>
@@ -560,7 +668,7 @@ export default function StocksPage() {
                     tickLine={false}
                     axisLine={false}
                     interval="preserveStartEnd"
-                    tickFormatter={(v: string) => v.slice(11, 16)}
+                    tickFormatter={(v: string) => formatBarLabel(v, timeframe, true)}
                   />
                   <YAxis
                     domain={[chartMin!, chartMax!]}
@@ -571,8 +679,13 @@ export default function StocksPage() {
                     tickFormatter={(v: number) => usd(v)}
                   />
                   <Tooltip
+                    cursor={{ stroke: '#4b5563', strokeWidth: 1 }}
                     content={
-                      <ChartTooltip activeIndicators={activeIndicators} accentColor={accentColor} />
+                      <ChartTooltip
+                        activeIndicators={activeIndicators}
+                        accentColor={accentColor}
+                        timeframe={timeframe}
+                      />
                     }
                   />
                   <Area
@@ -587,6 +700,7 @@ export default function StocksPage() {
                   />
                   {INDICATORS.map(
                     (ind) =>
+                      (ind.key !== 'vwap' || isIntraday(timeframe)) &&
                       activeIndicators.has(ind.key) && (
                         <Line
                           key={ind.key}
@@ -606,12 +720,20 @@ export default function StocksPage() {
               </ResponsiveContainer>
             ) : (
               <div className="h-56 flex items-center justify-center text-gray-600 text-sm">
-                No intraday data — market may be closed
+                {isIntraday(timeframe) ? 'No intraday data — market may be closed' : 'No historical data available'}
               </div>
             )}
           </div>
         </>
       )}
     </div>
+  )
+}
+
+export default function StocksPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-gray-950 text-gray-500 p-6">Loading…</div>}>
+      <StocksPageInner />
+    </Suspense>
   )
 }
