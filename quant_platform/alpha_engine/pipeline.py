@@ -99,6 +99,7 @@ class PipelineResult:
     quality_score: float
     stage_outcomes: list[StageOutcome]
     metrics: dict
+    bt_result: Any = None  # raw BacktestResult (equity curve, IS/OOS split, holdings) when backtest ran
     evaluated_at: str = field(default_factory=now_syd_iso)
 
     def to_dict(self) -> dict:
@@ -150,6 +151,8 @@ class AlphaValidationPipeline:
         returns_df: Any,      # pd.DataFrame — benchmark daily returns
         existing_formulas: list[str] | None = None,
         complexity: int = 0,
+        top_n: int = 5,
+        rebalance_freq: str = "W",
     ) -> PipelineResult:
         cfg = self.cfg
         rejections: list[str] = []
@@ -182,13 +185,15 @@ class AlphaValidationPipeline:
 
         # ── Stage 3: Backtest ──────────────────────────────────────────────────
         try:
-            bt_result = backtest_alpha(alpha_df, returns_df, top_n=5)
+            bt_result = backtest_alpha(alpha_df, returns_df, top_n=top_n, rebalance_freq=rebalance_freq)
         except Exception as e:
             rejections.append(f"Backtest failed: {e}")
             stages.append(StageOutcome("backtest", False, {"error": str(e)}))
             return self._result(False, rejections, warnings, 0.0, stages, metrics)
 
-        metrics = bt_result if isinstance(bt_result, dict) else {}
+        metrics = dict(bt_result.metrics) if hasattr(bt_result, "metrics") else (
+            bt_result if isinstance(bt_result, dict) else {}
+        )
         bt_ok, bt_warnings = validate_backtest(metrics)
         warnings.extend(bt_warnings)
 
@@ -229,7 +234,7 @@ class AlphaValidationPipeline:
             "n_days": n_days, "annual_turnover": ann_to, "win_rate": win_rt,
         }))
         if not bt_stage_passed:
-            return self._result(False, rejections, warnings, 0.0, stages, metrics)
+            return self._result(False, rejections, warnings, 0.0, stages, metrics, bt_result)
 
         # ── Stage 4: Walk-forward ──────────────────────────────────────────────
         wfo_passed, oos_is_ratio = _wfo_check(alpha_df, returns_df)
@@ -242,7 +247,7 @@ class AlphaValidationPipeline:
             "oos_is_ratio": oos_is_ratio,
         }))
         if not wfo_passed or oos_is_ratio < cfg.min_oos_is_ratio:
-            return self._result(False, rejections, warnings, 0.0, stages, metrics)
+            return self._result(False, rejections, warnings, 0.0, stages, metrics, bt_result)
 
         # ── Stage 5: Monte Carlo ──────────────────────────────────────────────
         equity_curve = _to_equity_curve(alpha_df, returns_df)
@@ -255,7 +260,7 @@ class AlphaValidationPipeline:
             )
         stages.append(StageOutcome("monte_carlo", mc_passed, {"ruin_prob": ruin_prob}))
         if not mc_passed:
-            return self._result(False, rejections, warnings, 0.0, stages, metrics)
+            return self._result(False, rejections, warnings, 0.0, stages, metrics, bt_result)
 
         # ── Stage 6: Cost impact ───────────────────────────────────────────────
         cost_adj_sharpe = _cost_adjusted_sharpe(sharpe, ann_to, cfg.cost_bps_per_leg)
@@ -270,14 +275,14 @@ class AlphaValidationPipeline:
             "cost_bps_per_leg": cfg.cost_bps_per_leg,
         }))
         if not cost_passed:
-            return self._result(False, rejections, warnings, 0.0, stages, metrics)
+            return self._result(False, rejections, warnings, 0.0, stages, metrics, bt_result)
 
         # ── Stage 7: Quality score ─────────────────────────────────────────────
         quality_score = compute_quality_score(metrics, complexity)
         metrics["quality_score"] = quality_score
         stages.append(StageOutcome("quality_score", True, {"score": quality_score}))
 
-        return self._result(True, [], warnings, quality_score, stages, metrics)
+        return self._result(True, [], warnings, quality_score, stages, metrics, bt_result)
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
@@ -289,6 +294,7 @@ class AlphaValidationPipeline:
         score: float,
         stages: list[StageOutcome],
         metrics: dict,
+        bt_result: Any = None,
     ) -> PipelineResult:
         return PipelineResult(
             accepted=accepted,
@@ -297,6 +303,7 @@ class AlphaValidationPipeline:
             quality_score=score,
             stage_outcomes=stages,
             metrics=metrics,
+            bt_result=bt_result,
         )
 
 

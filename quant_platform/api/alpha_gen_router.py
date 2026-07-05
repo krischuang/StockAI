@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import yfinance as yf
@@ -19,11 +20,21 @@ from ..core.timeutils import now_syd_iso
 from ..alpha_engine import (
     AlphaGenerator,
     AlphaEvaluator,
-    backtest_alpha,
-    compute_quality_score,
-    validate_alpha_df,
-    validate_backtest,
+    AlphaValidationPipeline,
+    PipelineConfig,
 )
+
+# Maps AlphaValidationPipeline stage names to the alpha_gen_jobs funnel columns.
+# Monte Carlo ruin-probability simulation is the pipeline's overfitting/robustness
+# check, so it's surfaced to the dashboard as "overfitting" rather than its
+# internal stage name.
+_STAGE_COUNT_COLUMN = {
+    "structure": "n_structure_passed",
+    "signal_quality": "n_signal_passed",
+    "backtest": "n_backtest_passed",
+    "walk_forward": "n_walkforward_passed",
+    "monte_carlo": "n_overfitting_passed",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +113,7 @@ def _build_returns_df(raw_data: dict[str, pd.DataFrame]) -> pd.DataFrame:
 # ── Background job ─────────────────────────────────────────────────────────────
 
 async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
+    started = time.monotonic()
     try:
         symbols = _get_symbols(req.universe)
         logger.info("Alpha gen job %s: fetching %d symbols", job_id, len(symbols))
@@ -117,6 +129,7 @@ async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
         evaluator = AlphaEvaluator(raw_data)
         returns_df = _build_returns_df(raw_data)
         generator = AlphaGenerator(max_depth=req.max_depth)
+        pipeline = AlphaValidationPipeline(PipelineConfig(max_formula_depth=req.max_depth))
 
         # Seed generator with existing formula strings to avoid duplicates
         existing = database.get_alpha_formula_strings(req.universe)
@@ -124,6 +137,7 @@ async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
 
         n_generated = 0
         n_accepted = 0
+        stage_counts = {col: 0 for col in _STAGE_COUNT_COLUMN.values()}
 
         for _ in range(req.n_alphas):
             node = generator.generate_one()
@@ -134,60 +148,55 @@ async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
             try:
                 alpha_df = evaluator.evaluate(node)
             except Exception as exc:
-                aid = database.save_alpha_candidate(
+                database.save_alpha_candidate(
                     job_id, node.to_string(), node.complexity(), node.depth(),
                     req.universe, error=str(exc)
                 )
-                database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted)
+                database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted, **stage_counts)
                 continue
 
-            valid, reason = validate_alpha_df(alpha_df)
-            if not valid:
-                aid = database.save_alpha_candidate(
-                    job_id, node.to_string(), node.complexity(), node.depth(),
-                    req.universe, error=reason
-                )
-                database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted)
-                continue
-
-            try:
-                result = backtest_alpha(alpha_df, returns_df, top_n=req.top_n,
-                                        rebalance_freq=req.rebalance_freq)
-            except Exception as exc:
-                aid = database.save_alpha_candidate(
-                    job_id, node.to_string(), node.complexity(), node.depth(),
-                    req.universe, error=f"Backtest failed: {exc}"
-                )
-                database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted)
-                continue
-
-            acceptable, warnings = validate_backtest(result.metrics)
-            quality = compute_quality_score(result.metrics, node.complexity())
-
-            aid = database.save_alpha_candidate(
-                job_id, node.to_string(), node.complexity(), node.depth(),
-                req.universe, quality_score=quality, warnings=warnings,
-                error=None if acceptable else "Failed validation"
+            result = pipeline.run(
+                node, alpha_df, returns_df,
+                existing_formulas=existing,
+                complexity=node.complexity(),
+                top_n=req.top_n,
+                rebalance_freq=req.rebalance_freq,
             )
 
-            result_dict = {
-                "equity_curve": result.equity_curve,
-                "dates": result.dates,
-                "metrics": result.metrics,
-                "is_metrics": result.is_metrics,
-                "oos_metrics": result.oos_metrics,
-                "yearly_returns": result.yearly_returns,
-                "monthly_returns": result.monthly_returns,
-                "top_holdings": result.top_holdings,
-                "top_n": req.top_n,
-                "rebalance_freq": req.rebalance_freq,
-            }
-            database.save_alpha_backtest(aid, result_dict)
+            for outcome in result.stage_outcomes:
+                col = _STAGE_COUNT_COLUMN.get(outcome.stage)
+                if col and outcome.passed:
+                    stage_counts[col] += 1
 
-            if acceptable and quality >= req.min_quality:
+            quality = result.metrics.get("quality_score")
+            aid = database.save_alpha_candidate(
+                job_id, node.to_string(), node.complexity(), node.depth(),
+                req.universe,
+                quality_score=quality,
+                warnings=result.warnings,
+                error=None if result.accepted else "; ".join(result.rejection_reasons),
+                stages=result.to_dict()["stages"],
+            )
+
+            if result.bt_result is not None:
+                bt = result.bt_result
+                database.save_alpha_backtest(aid, {
+                    "equity_curve": bt.equity_curve,
+                    "dates": bt.dates,
+                    "metrics": bt.metrics,
+                    "is_metrics": bt.is_metrics,
+                    "oos_metrics": bt.oos_metrics,
+                    "yearly_returns": bt.yearly_returns,
+                    "monthly_returns": bt.monthly_returns,
+                    "top_holdings": bt.top_holdings,
+                    "top_n": req.top_n,
+                    "rebalance_freq": req.rebalance_freq,
+                })
+
+            if result.accepted and quality is not None and quality >= req.min_quality:
                 n_accepted += 1
 
-            database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted)
+            database.update_alpha_job(job_id, n_generated=n_generated, n_accepted=n_accepted, **stage_counts)
 
         database.update_alpha_job(
             job_id,
@@ -195,12 +204,15 @@ async def _run_generation_job(job_id: str, req: GenerateRequest) -> None:
             n_generated=n_generated,
             n_accepted=n_accepted,
             completed_at=now_syd_iso(),
+            runtime_seconds=round(time.monotonic() - started, 1),
+            **stage_counts,
         )
         logger.info("Alpha gen job %s complete: %d generated, %d accepted", job_id, n_generated, n_accepted)
 
     except Exception as exc:
         logger.exception("Alpha gen job %s crashed", job_id)
-        database.update_alpha_job(job_id, status="failed", error=str(exc))
+        database.update_alpha_job(job_id, status="failed", error=str(exc),
+                                  runtime_seconds=round(time.monotonic() - started, 1))
 
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
@@ -216,6 +228,21 @@ async def start_generation(req: GenerateRequest, background_tasks: BackgroundTas
     job_id = database.create_alpha_job(req.universe, req.n_alphas, params)
     background_tasks.add_task(_run_generation_job, job_id, req)
     return {"job_id": job_id, "status": "running", "n_alphas": req.n_alphas}
+
+
+@alpha_gen_router.get("/jobs/latest")
+async def get_latest_job() -> dict:
+    """Most recent pipeline run — the Research Pipeline dashboard's primary view."""
+    job = database.get_latest_alpha_job()
+    if not job:
+        raise HTTPException(404, "No pipeline runs yet")
+    return job
+
+
+@alpha_gen_router.get("/jobs")
+async def list_jobs(limit: int = 20) -> list[dict]:
+    """Pipeline run history."""
+    return database.list_alpha_jobs(limit=limit)
 
 
 @alpha_gen_router.get("/jobs/{job_id}")
