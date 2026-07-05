@@ -59,7 +59,7 @@ from ..core.logging_utils import configure_sydney_logging
 from ..execution.safety import load_kill_switch_from_db
 from ..autonomous.scheduler import get_scheduler
 from .alpha_gen_router import alpha_gen_router
-from .autonomous_router import autonomous_router
+# from .autonomous_router import autonomous_router  # intentionally unmounted, see below
 from .crypto_router import crypto_router
 from .discovery_router import discovery_router
 from .paper_router import paper_router, scanner_router
@@ -141,7 +141,13 @@ app.include_router(alpha_gen_router)
 app.include_router(discovery_router)
 app.include_router(regime_router)
 app.include_router(portfolio_router)
-app.include_router(autonomous_router)
+# autonomous_router (P5 AutonomousResearchAgent / research_loop.py) is
+# intentionally NOT mounted — it's a superseded prototype with no frontend
+# UI that independently writes into the legacy `strategies` table on its own
+# schedule, disconnected from the orchestrator.py pipeline that's now the
+# single autonomous system. Left unmounted rather than deleted in case it's
+# wanted again later.
+# app.include_router(autonomous_router)
 # Phase 1 — live readiness
 app.include_router(safety_router)
 app.include_router(shadow_router)
