@@ -308,13 +308,16 @@ def place_order(req: PlaceOrderRequest):
 
 @router.delete("/orders/{order_id}")
 def cancel_order(order_id: str):
-    """Cancel a specific open order by order ID."""
+    """Cancel a specific open order by order ID (the broker's order id)."""
     try:
         success = _get_service().cancel(order_id)
     except IBKRClientError as exc:
         raise HTTPException(502, str(exc))
     if not success:
         raise HTTPException(404, f"Order {order_id} not found or already filled/cancelled")
+    # Reflect the cancel locally so ibkr_paper_sync's reconciliation loop
+    # doesn't have to guess "filled" for an order we know was cancelled.
+    database.update_ibkr_paper_order_status_by_broker_id(order_id, "cancelled")
     return {"cancelled": True, "order_id": order_id}
 
 

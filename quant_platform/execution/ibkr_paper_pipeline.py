@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -63,12 +65,49 @@ DEFAULT_IBKR_ELIGIBILITY_THRESHOLDS: dict = {
     "min_shadow_sharpe": 0.3,
 }
 
-DEFAULT_IBKR_PAPER_GATE_THRESHOLDS: dict = {
+DEV_IBKR_PAPER_GATE_THRESHOLDS: dict = {
     "min_ibkr_paper_days":       10,
     "min_ibkr_paper_trades":     5,
     "min_clean_reconciliation_ratio": 0.9,   # clean_days / paper_days
     "max_order_error_count":     3,
+    "max_drawdown_pct":          None,       # unenforced in dev
+    "require_positive_net_pnl":  False,
+    "require_positive_clv":      False,
+    "max_days_since_degradation": None,      # unenforced in dev
 }
+
+# Stricter production defaults per the user's spec: 30 days, 30 trades,
+# positive after-cost net PnL, positive CLV (execution quality vs. arrival
+# price — fill price vs. price at signal time, not Closing Line Value),
+# 95%+ clean reconciliation, zero unresolved critical order errors, no
+# recent degradation event.
+PRODUCTION_IBKR_PAPER_GATE_THRESHOLDS: dict = {
+    "min_ibkr_paper_days":       30,
+    "min_ibkr_paper_trades":     30,
+    "min_clean_reconciliation_ratio": 0.95,
+    "max_order_error_count":     0,
+    "max_drawdown_pct":          0.20,
+    "require_positive_net_pnl":  True,
+    "require_positive_clv":      True,
+    "max_days_since_degradation": 14,
+}
+
+# Backward-compat alias — existing callers passing no `thresholds` arg get
+# dev-mode behaviour, same as before this profile split.
+DEFAULT_IBKR_PAPER_GATE_THRESHOLDS = DEV_IBKR_PAPER_GATE_THRESHOLDS
+
+
+def ibkr_paper_gate_thresholds() -> dict:
+    """Selects the dev or production threshold profile from IBKR_PAPER_GATE_MODE
+    (env var, read on every call — same pattern as ibkr_paper_trading_enabled()).
+    Defaults to "dev" so existing deployments don't suddenly get gated harder."""
+    mode = os.getenv("IBKR_PAPER_GATE_MODE", "dev").strip().lower()
+    return dict(PRODUCTION_IBKR_PAPER_GATE_THRESHOLDS if mode == "production" else DEV_IBKR_PAPER_GATE_THRESHOLDS)
+
+STALE_ORDER_TIMEOUT_MINUTES = 15   # order still "submitted" + still open on the gateway past this age gets cancelled
+SUBMIT_RETRY_ATTEMPTS = 3          # bounded retry for clearly transient submission errors only
+SUBMIT_RETRY_BACKOFF_SECONDS = 1.5
+_TRANSIENT_ERROR_MARKERS = ("timeout", "timed out", "connection reset", "connection aborted", "temporarily unavailable")
 
 _DEGRADED_LIFECYCLE_STATES = ("degraded", "watchlist", "paused", "retired")
 _BLOCKED_CANDIDATE_STATUSES = (
@@ -386,10 +425,36 @@ def submit_decision(
             database.update_ibkr_paper_decision(decision["id"], status="rejected_portfolio_risk", reason=detail)
             return {"submitted": False, "reason": "portfolio_risk_rejected", "limit_type": limit_type, "detail": detail}
 
-    result = svc.submit(
-        symbol=symbol, side=decision["order_side"], quantity=decision["quantity"],
-        price=decision["estimated_price"], strategy_id=strategy_id,
-    )
+    result = None
+    last_exc: Exception | None = None
+    for attempt in range(1, SUBMIT_RETRY_ATTEMPTS + 1):
+        try:
+            result = svc.submit(
+                symbol=symbol, side=decision["order_side"], quantity=decision["quantity"],
+                price=decision["estimated_price"], strategy_id=strategy_id,
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            is_transient = any(m in str(exc).lower() for m in _TRANSIENT_ERROR_MARKERS)
+            if not is_transient or attempt == SUBMIT_RETRY_ATTEMPTS:
+                # Non-transient (bad symbol, insufficient funds, etc.) or retries
+                # exhausted — svc.submit() doesn't wrap place_order() in a
+                # blanket try/except, so without this the exception would
+                # propagate unhandled and no execution_audit row would exist
+                # for the attempt. Persist a rejection instead of silently losing it.
+                database.update_ibkr_paper_decision(
+                    decision["id"], status="rejected_error",
+                    reason=f"submission failed after {attempt} attempt(s): {exc}",
+                )
+                return {"submitted": False, "reason": "submission_error", "detail": str(exc)}
+            logger.warning(
+                "[ibkr_paper] transient error submitting %s %s (attempt %d/%d): %s — retrying",
+                strategy_id, symbol, attempt, SUBMIT_RETRY_ATTEMPTS, exc,
+            )
+            time.sleep(SUBMIT_RETRY_BACKOFF_SECONDS * attempt)
+
+    assert result is not None  # loop always either returns, breaks with result, or returns above
 
     if not result.safety.approved or result.order.status == OrderStatus.REJECTED:
         if exposure_tracker is not None:
@@ -455,15 +520,169 @@ def run_sync(adapter: IBKRPaperBrokerAdapter) -> dict:
         broker_id = row.get("broker_order_id")
         if not broker_id or broker_id in open_broker_ids:
             continue
-        # No longer open on the gateway — the paper broker fills market orders
-        # synchronously, so absence from open_orders means filled (or cancelled/
-        # rejected, which would already have a terminal status from submission).
-        database.update_ibkr_paper_order_status(row["id"], "filled")
+        # No longer open on the gateway. Rather than assuming "filled" (which
+        # can't tell a real fill apart from a cancel or a partial fill that
+        # was later cancelled), ask the broker for that order's actual
+        # terminal state and persist the real fill quantity/price/commission.
+        try:
+            terminal = adapter.get_order(broker_id)
+        except Exception:
+            terminal = None
+
+        if terminal is None:
+            # Aged out of the gateway's order history — can't determine the
+            # true state. Fall back to the previous best-effort assumption
+            # rather than leaving the row stuck in "submitted" forever.
+            database.update_ibkr_paper_order_status(row["id"], "filled")
+            updated += 1
+            continue
+
+        local_status = {
+            OrderStatus.FILLED:    "filled",
+            OrderStatus.PARTIAL:   "partial",
+            OrderStatus.CANCELLED: "cancelled",
+            OrderStatus.REJECTED:  "rejected",
+        }.get(terminal.status, "filled")
+
+        database.update_ibkr_paper_order_status(
+            row["id"], local_status,
+            filled_quantity=terminal.filled_quantity,
+            avg_fill_price=terminal.avg_fill_price,
+            commission=terminal.commission,
+        )
         updated += 1
 
     return {
         "synced": True, "equity": account.equity, "cash": account.cash,
         "positions": len(positions), "open_orders": len(open_orders), "orders_updated": updated,
+    }
+
+
+def check_stale_orders(adapter: IBKRPaperBrokerAdapter, timeout_minutes: int = STALE_ORDER_TIMEOUT_MINUTES) -> dict:
+    """
+    Cancel any order still "submitted" locally, still open on the gateway,
+    and older than `timeout_minutes` — a stuck order that's neither filled
+    nor rejected. Deliberately kept separate from run_sync(), which is
+    documented and relied upon (scripts/run_ibkr_paper_sync.py) as read-only;
+    this function actively cancels, so callers must invoke it explicitly.
+    """
+    try:
+        open_orders = adapter.get_open_orders()
+    except Exception as exc:
+        return {"checked": False, "reason": f"fetch_failed: {exc}"}
+    open_broker_ids = {o.order_id for o in open_orders}
+
+    now = now_syd()
+    cancelled = 0
+    checked = 0
+    for row in database.get_ibkr_paper_orders(status="submitted", limit=500):
+        broker_id = row.get("broker_order_id")
+        if not broker_id or broker_id not in open_broker_ids:
+            continue  # not open, or no broker id yet — run_sync() owns that case
+        try:
+            submitted_at = parse_syd(row["submitted_at"])
+        except Exception:
+            continue
+        age_minutes = (now - submitted_at).total_seconds() / 60
+        checked += 1
+        if age_minutes < timeout_minutes:
+            continue
+
+        try:
+            adapter.cancel_order(broker_id)
+        except Exception as exc:
+            logger.warning("[ibkr_paper] failed to cancel stale order %s (age=%.0fm): %s",
+                           broker_id, age_minutes, exc)
+            continue
+
+        database.update_ibkr_paper_order_status(row["id"], "cancelled_stale")
+        database.save_execution_audit({
+            "strategy_id": row.get("strategy_id", ""),
+            "trading_mode": "paper",
+            "broker_adapter": "ibkr_paper",
+            "symbol": row.get("symbol", ""),
+            "broker_order_id": broker_id,
+            "error_type": "stale_order_timeout",
+            "error_message": f"Order open {age_minutes:.0f}m (limit {timeout_minutes}m) — auto-cancelled",
+        })
+        logger.warning("[ibkr_paper] cancelled stale order %s for %s (age=%.0fm)",
+                       broker_id, row.get("symbol"), age_minutes)
+        cancelled += 1
+
+    return {"checked": True, "orders_checked": checked, "orders_cancelled": cancelled}
+
+
+GATEWAY_DEGRADED_ALERT_THRESHOLD = 3  # consecutive failed health snapshots before alerting an operator
+
+
+def check_gateway_health(adapter: IBKRPaperBrokerAdapter | None, job_id: str | None = None) -> dict:
+    """
+    Persist a gateway health snapshot and alert (once) if the gateway has
+    been unreachable/unauthenticated for GATEWAY_DEGRADED_ALERT_THRESHOLD
+    consecutive checks. Transport-agnostic: the CP REST transport has no
+    concept of "reconnect attempts" (it's stateless), so the degradation
+    signal is a run of bad snapshots rather than a single transport-reported
+    counter — works the same way whether the adapter is on TWS or CP.
+
+    Never raises — a health check failure is itself health information, not
+    an error to propagate. The autonomous pipeline must keep running
+    (research/backtesting/paper/shadow don't depend on IBKR) even when this
+    reports fully degraded.
+    """
+    if adapter is None:
+        health: dict = {"reachable": False, "authenticated": False, "error": "adapter not configured"}
+    else:
+        try:
+            health = adapter.health()
+        except Exception as exc:
+            health = {"reachable": False, "authenticated": False, "error": str(exc)}
+
+    reachable = bool(health.get("reachable"))
+    authenticated = bool(health.get("authenticated"))
+    order_submission_available = (
+        reachable and authenticated
+        and ibkr_paper_trading_enabled()
+        and not kill_switch_active()
+    )
+
+    database.save_ibkr_gateway_health_snapshot({
+        "transport": health.get("api_mode", "cpapi"),
+        "reachable": reachable,
+        "authenticated": authenticated,
+        "reconnect_attempts": health.get("reconnect_attempts"),
+        "order_submission_available": order_submission_available,
+        "error": health.get("error", ""),
+    })
+
+    alerted = False
+    recent = database.get_recent_ibkr_gateway_health_snapshots(limit=GATEWAY_DEGRADED_ALERT_THRESHOLD)
+    all_bad = len(recent) == GATEWAY_DEGRADED_ALERT_THRESHOLD and all(
+        not (r["reachable"] and r["authenticated"]) for r in recent
+    )
+    if all_bad:
+        existing = [
+            r for r in database.get_autonomous_recommendations(status="pending")
+            if r["recommendation_type"] == "ibkr_gateway_degraded"
+        ]
+        if not existing:
+            database.save_autonomous_recommendation({
+                "job_id": job_id,
+                "recommendation_type": "ibkr_gateway_degraded",
+                "title": "IBKR gateway degraded",
+                "reason": (
+                    f"IBKR gateway failed its last {GATEWAY_DEGRADED_ALERT_THRESHOLD} health checks "
+                    f"(reachable={reachable}, authenticated={authenticated}). Research, backtesting, "
+                    "paper, and shadow trading continue unaffected — no IBKR paper orders can be "
+                    "submitted until connectivity is restored."
+                ),
+                "data": {"reachable": reachable, "authenticated": authenticated, "error": health.get("error", "")},
+            })
+            alerted = True
+
+    return {
+        "reachable": reachable, "authenticated": authenticated,
+        "order_submission_available": order_submission_available,
+        "alerted": alerted,
     }
 
 
@@ -533,7 +752,7 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
 
     Returns (qualifies, reasons, metrics).
     """
-    t = {**DEFAULT_IBKR_PAPER_GATE_THRESHOLDS, **(thresholds or {})}
+    t = {**ibkr_paper_gate_thresholds(), **(thresholds or {})}
     state = database.get_ibkr_paper_strategy_state(strategy_id) or {}
 
     orders = database.get_ibkr_paper_orders(strategy_id=strategy_id, status="filled", limit=1000)
@@ -550,6 +769,7 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
 
     spent = received = 0.0
     symbol_qty: dict[str, float] = {}
+    clv_samples: list[float] = []  # execution quality vs. arrival price, not Closing Line Value
     for o in orders:
         dec = decisions.get(o["decision_id"])
         if not dec:
@@ -561,6 +781,16 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
         elif dec.get("order_side") == "sell":
             received += notional
             symbol_qty[dec["symbol"]] = symbol_qty.get(dec["symbol"], 0.0) - float(dec.get("quantity", 0))
+
+        arrival_price = float(dec.get("estimated_price", 0) or 0)
+        fill_price = o.get("avg_fill_price")
+        if arrival_price > 0 and fill_price:
+            # Positive = filled better than the price observed at signal time
+            # (paid less on a buy, received more on a sell).
+            sign = -1.0 if dec.get("order_side") == "buy" else 1.0
+            clv_samples.append(sign * (float(fill_price) - arrival_price) / arrival_price)
+
+    avg_clv = (sum(clv_samples) / len(clv_samples)) if clv_samples else None
 
     latest_snapshot = database.get_latest_ibkr_account_snapshot()
     mkt_value_now = 0.0
@@ -602,12 +832,36 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
         reasons.append(f"ibkr_paper_trades {trades} < min {t['min_ibkr_paper_trades']}")
     if days > 0 and (clean_days / max(days, 1)) < t["min_clean_reconciliation_ratio"]:
         reasons.append(f"reconciliation clean ratio {clean_days}/{days} < min {t['min_clean_reconciliation_ratio']}")
+    if t.get("max_drawdown_pct") is not None and max_drawdown > t["max_drawdown_pct"]:
+        reasons.append(f"max_drawdown {max_drawdown:.1%} > max {t['max_drawdown_pct']:.1%}")
+    if t.get("require_positive_net_pnl") and net_pnl <= 0:
+        reasons.append(f"net_pnl {net_pnl:.2f} is not positive")
+    if t.get("require_positive_clv"):
+        if avg_clv is None:
+            reasons.append("no CLV data available (no filled orders with recorded fill price)")
+        elif avg_clv <= 0:
+            reasons.append(f"avg CLV {avg_clv:.4%} is not positive")
     if error_count > t["max_order_error_count"]:
         reasons.append(f"ibkr_order_error_count {error_count} > max {t['max_order_error_count']}")
 
     lc = database.get_lifecycle(strategy_id)
     if (lc or {}).get("status") in ("degraded", "watchlist"):
         reasons.append(f"lifecycle state is {(lc or {}).get('status')}")
+
+    if t.get("max_days_since_degradation") is not None:
+        lookback = t["max_days_since_degradation"]
+        for tr in database.get_recent_transitions(strategy_id=strategy_id, limit=50):
+            if tr.get("to_status") not in ("degraded", "watchlist"):
+                continue
+            try:
+                age_days = (now_syd() - parse_syd(tr["transitioned_at"])).days
+            except (ValueError, KeyError):
+                continue
+            if age_days <= lookback:
+                reasons.append(
+                    f"degraded {age_days}d ago (within {lookback}d lookback): {tr.get('reason', '')}"
+                )
+            break  # transitions are ordered most-recent-first; only the latest matters
 
     try:
         violations = database.count_recent_safety_violations(hours=24)
@@ -620,5 +874,6 @@ def evaluate_performance_gate(strategy_id: str, thresholds: dict | None = None) 
         "ibkr_paper_days": days, "ibkr_paper_trades": trades, "ibkr_paper_net_pnl": net_pnl,
         "ibkr_paper_sharpe": sharpe, "ibkr_paper_max_drawdown": max_drawdown,
         "ibkr_reconciliation_clean_days": clean_days, "ibkr_order_error_count": error_count,
+        "ibkr_paper_avg_clv": avg_clv,
     }
     return (len(reasons) == 0), reasons, metrics

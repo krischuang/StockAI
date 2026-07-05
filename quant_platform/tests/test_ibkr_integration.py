@@ -1175,6 +1175,7 @@ class TestPublicAdapterInterface(unittest.TestCase):
         mock_ibkr._client.get_account_pnl.return_value = {"daily": 100.0}
         adapter._ibkr = mock_ibkr
         adapter._account_id = "DU9999999"
+        adapter._api_mode = "cpapi"
         return adapter
 
     def test_get_latest_price_is_public_method(self):

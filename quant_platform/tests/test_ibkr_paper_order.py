@@ -47,6 +47,7 @@ def _make_adapter(account_id: str = "DU9999999") -> IBKRPaperBrokerAdapter:
     broker._client = _make_mock_client()
     adapter._ibkr = broker
     adapter._account_id = account_id
+    adapter._api_mode = "cpapi"
     return adapter
 
 

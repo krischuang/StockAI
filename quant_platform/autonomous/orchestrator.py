@@ -123,6 +123,7 @@ from ..paper_trading.session_runner import run_step
 from ..portfolio_risk import allocator as portfolio_allocator
 from ..portfolio_risk import ledger as portfolio_ledger
 from ..portfolio_risk.risk_limits import ExposureTracker, PortfolioRiskLimits, check_portfolio_circuit_breaker
+from ..regime.detector import RegimeDetector
 from ..shadow.session import ShadowSessionManager
 from ..shadow.session_runner import run_shadow_step
 from ..strategy_discovery.definitions import (
@@ -2188,10 +2189,24 @@ class PipelineOrchestrator:
             adapter, _svc = _get_ibkr_adapter_and_service()
         except Exception as exc:
             logger.warning("IBKR paper sync skipped: %s", exc)
+            # Still worth a health snapshot — "not configured" is itself a
+            # degraded state a supervisor should track over time.
+            ibkr_paper_pipeline.check_gateway_health(None, job_id=job_id)
             return {"synced": False, "skipped": True, "skipped_reason": f"IBKR not configured: {exc}"}
+
+        health_result = ibkr_paper_pipeline.check_gateway_health(adapter, job_id=job_id)
+        if health_result.get("alerted"):
+            logger.warning("IBKR gateway degraded — recommendation created for job %s", job_id)
 
         result = ibkr_paper_pipeline.run_sync(adapter)
         logger.info("IBKR paper sync: %s", result)
+
+        stale_result = ibkr_paper_pipeline.check_stale_orders(adapter)
+        if stale_result.get("orders_cancelled"):
+            logger.warning("IBKR paper sync: cancelled %d stale order(s)", stale_result["orders_cancelled"])
+        result["stale_order_check"] = stale_result
+        result["gateway_health"] = health_result
+
         return {**result, "dry_run": dry_run}
 
     # ── Step 15: IBKR Reconciliation ───────────────────────────────────────────

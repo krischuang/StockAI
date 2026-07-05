@@ -2683,9 +2683,10 @@ def save_execution_audit(record: dict) -> str:
                 symbol, side, quantity, order_type, safety_approved, rejection_reason,
                 submitted_to_broker, broker_order_id, timestamp,
                 price_estimate, limit_price, stop_price, cost_breakdown,
-                latency_ms, error_type, error_message, broker_response_raw)
+                latency_ms, error_type, error_message, broker_response_raw,
+                filled_quantity, avg_fill_price, commission)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (rid,
              record.get("strategy_id", ""),
              record.get("trading_mode", ""),
@@ -2707,7 +2708,10 @@ def save_execution_audit(record: dict) -> str:
              record.get("latency_ms", 0),
              record.get("error_type", ""),
              record.get("error_message", ""),
-             record.get("broker_response_raw", "")),
+             record.get("broker_response_raw", ""),
+             record.get("filled_quantity"),
+             record.get("avg_fill_price"),
+             record.get("commission")),
         )
     return rid
 
@@ -4279,15 +4283,65 @@ def get_ibkr_paper_orders(strategy_id: str | None = None, status: str | None = N
     return [_row_to_dict(r) for r in rows]
 
 
-def update_ibkr_paper_order_status(order_id: str, status: str, raw_response: dict | None = None) -> None:
+def update_ibkr_paper_order_status(
+    order_id: str, status: str, raw_response: dict | None = None,
+    filled_quantity: float | None = None, avg_fill_price: float | None = None,
+    commission: float | None = None,
+) -> None:
+    fields: dict = {"status": status, "updated_at": now_syd_iso()}
+    if raw_response is not None:
+        fields["raw_response"] = json.dumps(raw_response)
+    if filled_quantity is not None:
+        fields["filled_quantity"] = filled_quantity
+    if avg_fill_price is not None:
+        fields["avg_fill_price"] = avg_fill_price
+    if commission is not None:
+        fields["commission"] = commission
+    set_clause = ", ".join(f"{k}=?" for k in fields)
     with _connect() as conn:
-        if raw_response is not None:
-            conn.execute(
-                "UPDATE ibkr_paper_orders SET status=?, raw_response=? WHERE id=?",
-                (status, json.dumps(raw_response), order_id),
-            )
-        else:
-            conn.execute("UPDATE ibkr_paper_orders SET status=? WHERE id=?", (status, order_id))
+        conn.execute(
+            f"UPDATE ibkr_paper_orders SET {set_clause} WHERE id=?",
+            list(fields.values()) + [order_id],
+        )
+
+
+def update_ibkr_paper_order_status_by_broker_id(broker_order_id: str, status: str) -> bool:
+    """Used by the cancel endpoint, which only has the broker's order id, not
+    our local row id. Returns True if a row was updated."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE ibkr_paper_orders SET status=?, updated_at=? WHERE broker_order_id=? AND status='submitted'",
+            (status, now_syd_iso(), broker_order_id),
+        )
+        return cur.rowcount > 0
+
+
+def save_ibkr_gateway_health_snapshot(data: dict) -> str:
+    sid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            """INSERT INTO ibkr_gateway_health_snapshots
+               (id, snapshot_at, transport, reachable, authenticated,
+                reconnect_attempts, order_submission_available, error)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sid, now_syd_iso(),
+             data.get("transport", ""),
+             1 if data.get("reachable") else 0,
+             1 if data.get("authenticated") else 0,
+             data.get("reconnect_attempts"),
+             1 if data.get("order_submission_available") else 0,
+             data.get("error", "")),
+        )
+    return sid
+
+
+def get_recent_ibkr_gateway_health_snapshots(limit: int = 10) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ibkr_gateway_health_snapshots ORDER BY snapshot_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 # ── IBKR account snapshots (immutable) ────────────────────────────────────────

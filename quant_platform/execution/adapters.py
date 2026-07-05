@@ -726,6 +726,9 @@ class ExecutionService:
                 "error_type": error_type,
                 "error_message": error_message,
                 "broker_response_raw": broker_response_raw,
+                "filled_quantity": order.filled_quantity,
+                "avg_fill_price": order.avg_fill_price,
+                "commission": order.commission,
             })
         except Exception as exc:
             logger.warning("Execution audit logging failed: %s", exc)

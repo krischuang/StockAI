@@ -36,7 +36,7 @@ from quant_platform.core.timeutils import now_syd, today_syd
 from quant_platform.execution import ibkr_paper_pipeline as pipe
 from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
 from quant_platform.execution.brokers.base import (
-    Account, OrderSide, OrderStatus, OrderType, Position,
+    Account, Order, OrderSide, OrderStatus, OrderType, Position,
 )
 
 
@@ -58,6 +58,14 @@ def _mock_adapter(account_id: str = "DU9999999", authenticated: bool = True, con
     adapter.get_open_orders.return_value = []
     adapter.get_account.return_value = Account(
         broker="ibkr_paper", equity=100_000.0, cash=100_000.0, buying_power=100_000.0, num_positions=0,
+    )
+    # Default terminal state for an order that's no longer open — tests that
+    # care about a specific outcome (partial/cancelled/rejected) override
+    # adapter.get_order.return_value themselves.
+    adapter.get_order.return_value = Order(
+        order_id="broker-order", symbol="AAPL", side=OrderSide.BUY, order_type=OrderType.MARKET,
+        quantity=10, limit_price=None, stop_price=None, status=OrderStatus.FILLED,
+        filled_quantity=10, avg_fill_price=100.0, commission=1.0,
     )
     return adapter
 
