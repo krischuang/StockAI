@@ -37,6 +37,7 @@ LIMIT_WEEKLY_LOSS = "weekly_loss_cap"
 LIMIT_MONTHLY_DRAWDOWN = "monthly_drawdown_cap"
 LIMIT_CORRELATED_STRATEGY = "correlated_strategy_cap"
 LIMIT_MIN_NOTIONAL = "min_notional"
+LIMIT_DAILY_TURNOVER = "daily_turnover_cap"
 
 
 @dataclass
@@ -52,6 +53,7 @@ class PortfolioRiskLimits:
     max_monthly_drawdown_pct: float = 0.15
     max_correlated_strategy_exposure_pct: float | None = None
     min_order_notional: float = 100.0
+    max_daily_turnover_pct: float = 1.00   # sum(|traded notional|) / equity, per trading day
 
     @classmethod
     def from_dict(cls, d: dict) -> "PortfolioRiskLimits":
@@ -73,6 +75,7 @@ class PortfolioRiskLimits:
             "max_monthly_drawdown_pct": self.max_monthly_drawdown_pct,
             "max_correlated_strategy_exposure_pct": self.max_correlated_strategy_exposure_pct,
             "min_order_notional": self.min_order_notional,
+            "max_daily_turnover_pct": self.max_daily_turnover_pct,
         }
 
 
@@ -247,5 +250,16 @@ def check_portfolio_circuit_breaker(limits: PortfolioRiskLimits) -> tuple[bool, 
         drawdown = (peak_equity - latest_equity) / peak_equity
         if drawdown > limits.max_monthly_drawdown_pct:
             return True, LIMIT_MONTHLY_DRAWDOWN
+
+    today = latest.get("trading_date", "")
+    if today:
+        from .ledger import ENTRY_FILL
+        fills_today = database.get_portfolio_ledger_entries(
+            entry_type=ENTRY_FILL, start_date=today, end_date=today, limit=10_000,
+        )
+        turnover_notional = sum(abs(float(f.get("quantity", 0)) * float(f.get("price", 0))) for f in fills_today)
+        turnover_pct = turnover_notional / latest_equity
+        if turnover_pct > limits.max_daily_turnover_pct:
+            return True, LIMIT_DAILY_TURNOVER
 
     return False, ""

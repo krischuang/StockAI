@@ -24,9 +24,45 @@ from datetime import datetime, timedelta
 from ..core import database
 from ..core.timeutils import now_syd
 from ..governance.lifecycle_manager import StrategyLifecycleState
+from ..regime.detector import RegimeType
+from ..regime.router import RegimeRouter
 from ..strategy_discovery.definitions import StrategyStatus
 from ..validation.overfitting import RISK_EXTREME, RISK_HIGH, RISK_LOW, RISK_MEDIUM
 from .risk_limits import PortfolioRiskLimits
+
+# Soft nudges, not hard gates — a strategy excluded by the current regime is
+# still allocatable (regime detection is probabilistic, not a risk limit),
+# just dampened. Hard risk constraints live in risk_limits.py, not here.
+_REGIME_PRIMARY_MULTIPLIER = 1.15
+_REGIME_SECONDARY_MULTIPLIER = 1.05
+_REGIME_EXCLUDED_MULTIPLIER = 0.85
+
+
+def _regime_multiplier(template: str, regime: RegimeType | None, router: RegimeRouter) -> float:
+    """
+    Matches a strategy_candidates.template (e.g. "RSI_MEAN_REVERSION") against
+    the RegimeRouter's strategy-name lists (e.g. "rsi_mean_reversion") via
+    case-insensitive substring matching in both directions — there's no
+    formal registry mapping template IDs to canonical regime-router names,
+    so this is deliberately approximate. Falls back to 1.0 (no adjustment)
+    when nothing matches, which is the common case for templates the router
+    doesn't have an opinion on.
+    """
+    if regime is None or not template:
+        return 1.0
+    name = template.lower()
+
+    def _matches(candidates: list[str]) -> bool:
+        return any(c in name or name in c for c in candidates)
+
+    mapping = router.get_routing(regime)
+    if _matches(mapping.excluded_strategies):
+        return _REGIME_EXCLUDED_MULTIPLIER
+    if _matches(mapping.primary_strategies):
+        return _REGIME_PRIMARY_MULTIPLIER
+    if _matches(mapping.secondary_strategies):
+        return _REGIME_SECONDARY_MULTIPLIER
+    return 1.0
 
 _ZERO_ALLOCATION_LIFECYCLE_STATES = {
     StrategyLifecycleState.WATCHLIST.value,
@@ -236,14 +272,23 @@ def compute_allocations(
     weights: dict | None = None,
     portfolio_halted: bool = False,
     halt_reason: str = "",
+    regime: str | RegimeType | None = None,
 ) -> list[AllocationResult]:
     """
-    Orchestrates fetch -> score -> hard-zero gates -> weight normalization ->
-    per-strategy cap with water-filling redistribution -> global gross cap.
+    Orchestrates fetch -> score -> regime nudge -> hard-zero gates -> weight
+    normalization -> per-strategy cap with water-filling redistribution ->
+    global gross cap.
+
+    `regime`, when given, softly boosts strategies the current market regime
+    favours and dampens ones it excludes (see _regime_multiplier) — it never
+    hard-zeros a strategy on its own; regime detection is probabilistic,
+    unlike the risk_limits.py caps which are hard constraints.
     """
     now = now_syd()
     results: list[AllocationResult] = []
     scored: list[tuple[str, float, list[str], list[str], bool, str]] = []
+    regime_type = RegimeType(regime) if isinstance(regime, str) else regime
+    regime_router = RegimeRouter()
 
     for sid in strategy_ids:
         inputs = _fetch_strategy_inputs(sid, 0)
@@ -252,6 +297,11 @@ def compute_allocations(
             candidate, inputs["lifecycle"], inputs["profitability"], inputs["ibkr_state"],
             inputs["recent_events"], now, weights,
         )
+        if not hard_zero and regime_type is not None:
+            multiplier = _regime_multiplier(candidate.get("template", ""), regime_type, regime_router)
+            if multiplier != 1.0:
+                score *= multiplier
+                reasons.append(f"regime {regime_type.value} adjustment x{multiplier:.2f}")
         if portfolio_halted:
             hard_zero, hard_zero_reason = True, f"portfolio_circuit_breaker:{halt_reason}"
             reasons.append(f"portfolio circuit breaker tripped: {halt_reason}")

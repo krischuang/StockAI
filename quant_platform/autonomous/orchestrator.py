@@ -1969,10 +1969,27 @@ class PipelineOrchestrator:
         cash_reserve_pct = float(cfg.get("cash_reserve_pct", 0.05) or 0.05)
         total_allocatable = max(0.0, equity * (1.0 - cash_reserve_pct))
 
+        # Best-effort regime read — a detection failure (e.g. market-data
+        # fetch error) must never block allocation; it just falls back to no
+        # regime adjustment, same as omitting the argument entirely.
+        regime_value = None
+        try:
+            regime_state = RegimeDetector().detect()
+            regime_value = regime_state.regime.value
+            if not dry_run:
+                database.save_regime_snapshot(
+                    regime_state.regime.value, regime_state.confidence,
+                    regime_state.method, regime_state.features, regime_state.history,
+                )
+        except Exception as exc:
+            errors.append(f"regime_detection: {exc}")
+            logger.warning("[portfolio_allocation_and_risk_check] regime detection failed: %s", exc)
+
         try:
             allocations = portfolio_allocator.compute_allocations(
                 strategy_ids, total_allocatable, limits, trading_date,
                 weights=weights, portfolio_halted=halted, halt_reason=halt_reason,
+                regime=regime_value,
             )
         except Exception as exc:
             allocations = []
