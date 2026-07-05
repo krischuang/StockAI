@@ -877,11 +877,17 @@ class PipelineOrchestrator:
     def get_status(self) -> dict:
         jobs = database.get_autonomous_jobs(limit=1)
         latest = jobs[0] if jobs else None
+        ibkr_health = database.get_recent_ibkr_gateway_health_snapshots(limit=1)
+        ibkr_health = ibkr_health[0] if ibkr_health else None
+        pending_recs = database.get_autonomous_recommendations(status="pending", limit=200)
         return {
             "is_running":       _running_job_id is not None,
             "running_job_id":   _running_job_id,
             "latest_job":       latest,
             "latest_report":    database.get_latest_autonomous_report(),
+            "ibkr_gateway":     ibkr_health,
+            "pending_recommendations_count": len(pending_recs),
+            "cycle_status_summary": _synthesize_cycle_status(latest, ibkr_health, pending_recs),
         }
 
     def get_latest_report(self) -> dict | None:
@@ -3189,6 +3195,47 @@ def _parse_json(value: Any) -> Any:
         except (json.JSONDecodeError, ValueError):
             return None
     return None
+
+
+def _synthesize_cycle_status(latest_job: dict | None, ibkr_health: dict | None, pending_recs: list[dict]) -> str:
+    """
+    One sentence summarising: did the last cycle complete, is IBKR paper
+    trading healthy, and is anything waiting on a human — the exact
+    supervision-first framing the dashboard is built around (see
+    dashboard/src/app/autonomous-os/page.tsx). Composed from data already
+    computed above, not a new data source.
+    """
+    parts: list[str] = []
+
+    if latest_job is None:
+        parts.append("No autonomous cycle has run yet.")
+    elif latest_job.get("status") == "running":
+        parts.append("Autonomous cycle in progress.")
+    elif latest_job.get("status") == "completed":
+        parts.append("Autonomous cycle completed.")
+    elif latest_job.get("status") == "failed":
+        parts.append(f"Last autonomous cycle failed: {latest_job.get('error') or 'unknown error'}.")
+    else:
+        parts.append(f"Last autonomous cycle finished with status '{latest_job.get('status')}'.")
+
+    if ibkr_health is None:
+        parts.append("IBKR paper trading has not been checked yet.")
+    elif ibkr_health.get("reachable") and ibkr_health.get("authenticated"):
+        parts.append("IBKR paper trading healthy.")
+    else:
+        parts.append("IBKR paper trading degraded — no orders can be submitted.")
+
+    gateway_alerts = [r for r in pending_recs if r.get("recommendation_type") == "ibkr_gateway_degraded"]
+    other_pending = [r for r in pending_recs if r.get("recommendation_type") != "ibkr_gateway_degraded"]
+
+    if gateway_alerts:
+        parts.append(f"{len(gateway_alerts)} gateway alert(s) need review.")
+    if other_pending:
+        parts.append(f"{len(other_pending)} recommendation(s) awaiting review.")
+    if not gateway_alerts and not other_pending:
+        parts.append("No policy exceptions. No action required.")
+
+    return " ".join(parts)
 
 
 # ── Module-level convenience ──────────────────────────────────────────────────

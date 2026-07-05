@@ -103,11 +103,24 @@ interface Recommendation {
   } | null
 }
 
+interface IbkrGatewayHealth {
+  snapshot_at: string
+  transport: string
+  reachable: boolean
+  authenticated: boolean
+  reconnect_attempts: number | null
+  order_submission_available: boolean
+  error: string
+}
+
 interface PipelineStatus {
   is_running: boolean
   running_job_id: string | null
   latest_job: Job | null
   latest_report: Report | null
+  ibkr_gateway: IbkrGatewayHealth | null
+  pending_recommendations_count: number
+  cycle_status_summary: string
 }
 
 interface ScheduleConfig {
@@ -235,6 +248,80 @@ function DryRunBadge() {
     <span className="text-xs px-1.5 py-0.5 rounded bg-yellow-900/40 text-yellow-400 font-mono border border-yellow-800/40">
       dry-run
     </span>
+  )
+}
+
+function RecommendationCard({
+  rec, onReview, onOpenTimeline,
+}: {
+  rec: Recommendation
+  onReview: (recId: string, action: 'approve' | 'reject') => void
+  onOpenTimeline: (candidate: { id: string; name: string }) => void
+}) {
+  return (
+    <div className="bg-gray-900 border border-gray-800/60 rounded p-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 mb-1 flex-wrap">
+            <StatusBadge status={rec.status} />
+            {rec.dry_run === 1 && <DryRunBadge />}
+            <span className="text-gray-500 text-xs">{rec.recommendation_type.replace(/_/g, ' ')}</span>
+            <SuspicionBadge score={rec.suspicion_score} />
+          </div>
+          <div className="text-gray-200 text-sm font-medium">{rec.title}</div>
+          <div className="text-gray-500 text-xs mt-0.5 leading-relaxed">{rec.reason}</div>
+          {rec.candidate && (
+            <div className="mt-1.5 flex items-center gap-2 text-xs text-gray-600">
+              <span>
+                Candidate: <span className="text-gray-400">{rec.candidate.name}</span>
+                {rec.candidate.sharpe != null && ` · Sharpe ${rec.candidate.sharpe.toFixed(2)}`}
+              </span>
+              <button
+                onClick={() => onOpenTimeline({ id: rec.candidate!.id, name: rec.candidate!.name })}
+                className="text-blue-500 hover:text-blue-400 underline text-xs"
+              >
+                Timeline
+              </button>
+            </div>
+          )}
+          {rec.session && (
+            <div className="mt-0.5 text-xs text-gray-600">
+              Session: <span className="text-gray-400">{rec.session.id.slice(0, 8)}</span>
+              {' '}· <span className={
+                rec.session.degradation === 'DEGRADED' ? 'text-red-400'
+                  : rec.session.degradation === 'WATCH' ? 'text-yellow-400'
+                  : 'text-gray-400'
+              }>{rec.session.degradation}</span>
+              {rec.session.total_return != null && ` · Return ${fmtPct(rec.session.total_return)}`}
+            </div>
+          )}
+          <div className="text-gray-700 text-xs mt-1">{fmtTime(rec.created_at)}</div>
+        </div>
+        <div className="flex flex-col gap-1 items-end shrink-0">
+          {rec.status === 'pending' && (
+            <div className="flex gap-1">
+              <button
+                onClick={() => onReview(rec.id, 'approve')}
+                className="text-xs px-2 py-1 rounded bg-emerald-900/40 text-emerald-400 hover:bg-emerald-900/60 transition-colors"
+              >
+                Approve
+              </button>
+              <button
+                onClick={() => onReview(rec.id, 'reject')}
+                className="text-xs px-2 py-1 rounded bg-red-900/40 text-red-400 hover:bg-red-900/60 transition-colors"
+              >
+                Reject
+              </button>
+            </div>
+          )}
+          {rec.reviewed_at && (
+            <div className="text-gray-600 text-xs text-right">
+              by {rec.reviewed_by}<br />{fmtTime(rec.reviewed_at)}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -450,7 +537,7 @@ function PipelineProgress({ job, isRunning }: { job: Job | null; isRunning: bool
     <div className="bg-gray-900 border border-gray-800/60 rounded p-4">
       {!job && (
         <div className="text-gray-600 text-sm text-center py-4">
-          No pipeline run yet — click &quot;Run Pipeline&quot; to start.
+          No pipeline run yet — wait for the scheduled cycle, or use &quot;Run Now (Manual)&quot; above.
         </div>
       )}
       {job && (
@@ -1415,9 +1502,10 @@ export default function AutonomousOSPage() {
           <button
             onClick={() => handleRunOnce()}
             disabled={isRunning || loading}
-            className="text-xs px-3 py-1.5 rounded bg-blue-700 text-white hover:bg-blue-600 transition-colors disabled:opacity-40 font-medium"
+            title="Manual override — the scheduler below runs this automatically"
+            className="text-xs px-3 py-1.5 rounded bg-gray-800 text-gray-300 border border-gray-700 hover:bg-gray-700 transition-colors disabled:opacity-40"
           >
-            {loading ? 'Starting…' : 'Run Pipeline'}
+            {loading ? 'Starting…' : 'Run Now (Manual)'}
           </button>
           <button
             onClick={() => refreshRef.current()}
@@ -1470,7 +1558,7 @@ export default function AutonomousOSPage() {
       )}
 
       {/* Stats row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2 mb-3">
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2 mb-3">
         <StatCard
           label="Pipeline Status"
           value={isRunning ? 'RUNNING' : (latestJob?.status?.toUpperCase() ?? 'IDLE')}
@@ -1489,6 +1577,12 @@ export default function AutonomousOSPage() {
           value={latestReport?.candidates_promoted ?? 0}
           color="text-emerald-400"
           sub="to paper trading"
+        />
+        <StatCard
+          label="Flagged"
+          value={Number(latestReport?.summary?.candidates_flagged_with_warnings ?? 0)}
+          color={Number(latestReport?.summary?.candidates_flagged_with_warnings ?? 0) > 0 ? 'text-yellow-400' : 'text-gray-400'}
+          sub="promoted with warnings"
         />
         <StatCard label="Sessions Updated" value={latestReport?.paper_sessions_updated ?? 0} sub="this run" />
         <StatCard
@@ -1569,6 +1663,89 @@ export default function AutonomousOSPage() {
       {/* ── Tab: Overview ─────────────────────────────────────────────────────── */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {status?.cycle_status_summary && (
+            <div className={`rounded p-3 text-sm border ${
+              status.ibkr_gateway && !(status.ibkr_gateway.reachable && status.ibkr_gateway.authenticated)
+                ? 'bg-orange-950/20 border-orange-900/40 text-orange-300'
+                : 'bg-gray-900 border-gray-800/60 text-gray-300'
+            }`}>
+              {status.cycle_status_summary}
+            </div>
+          )}
+          <div>
+            <SectionHeader title="IBKR Gateway" />
+            <div className="bg-gray-900 border border-gray-800/60 rounded p-4">
+              {status?.ibkr_gateway ? (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+                  <div>
+                    <div className="text-gray-500 text-xs mb-0.5">Reachable</div>
+                    <div className={status.ibkr_gateway.reachable ? 'text-emerald-400' : 'text-red-400'}>
+                      {status.ibkr_gateway.reachable ? 'Yes' : 'No'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-500 text-xs mb-0.5">Authenticated</div>
+                    <div className={status.ibkr_gateway.authenticated ? 'text-emerald-400' : 'text-red-400'}>
+                      {status.ibkr_gateway.authenticated ? 'Yes' : 'No'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-500 text-xs mb-0.5">Order submission</div>
+                    <div className={status.ibkr_gateway.order_submission_available ? 'text-emerald-400' : 'text-gray-500'}>
+                      {status.ibkr_gateway.order_submission_available ? 'Available' : 'Unavailable'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-500 text-xs mb-0.5">Last checked</div>
+                    <div className="text-gray-300 font-mono text-xs">
+                      {new Date(status.ibkr_gateway.snapshot_at).toLocaleString()}
+                    </div>
+                  </div>
+                  {status.ibkr_gateway.reconnect_attempts != null && (
+                    <div>
+                      <div className="text-gray-500 text-xs mb-0.5">Reconnect attempts</div>
+                      <div className="text-gray-300">{status.ibkr_gateway.reconnect_attempts}</div>
+                    </div>
+                  )}
+                  {status.ibkr_gateway.error && (
+                    <div className="col-span-2 sm:col-span-4">
+                      <div className="text-gray-500 text-xs mb-0.5">Last error</div>
+                      <div className="text-red-400 text-xs font-mono">{status.ibkr_gateway.error}</div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-gray-600 text-sm">No IBKR health check has run yet.</p>
+              )}
+            </div>
+          </div>
+          <div>
+            <SectionHeader title="Needs Your Attention" badge={pendingRecs.length || undefined} />
+            {pendingRecs.length === 0 ? (
+              <div className="bg-gray-900 border border-emerald-900/30 rounded p-3 text-sm text-emerald-400/90">
+                ✓ Nothing requires approval right now — the system is operating within its guardrails.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {pendingRecs.slice(0, 5).map(rec => (
+                  <RecommendationCard
+                    key={rec.id}
+                    rec={rec}
+                    onReview={handleReview}
+                    onOpenTimeline={setTimelineCandidate}
+                  />
+                ))}
+                {pendingRecs.length > 5 && (
+                  <button
+                    onClick={() => setActiveTab('recommendations')}
+                    className="text-xs text-blue-500 hover:text-blue-400 underline"
+                  >
+                    View all {pendingRecs.length} pending in Recommendations →
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <div>
             <SectionHeader title="Scheduler" />
             <SchedulerCard
@@ -1606,7 +1783,7 @@ export default function AutonomousOSPage() {
       {activeTab === 'jobs' && (
         <div className="space-y-3">
           {jobs.length === 0 && (
-            <p className="text-gray-600 text-sm">No pipeline runs yet. Click &quot;Run Pipeline&quot; to start.</p>
+            <p className="text-gray-600 text-sm">No pipeline runs yet. Wait for the scheduled cycle, or use &quot;Run Now (Manual)&quot; above.</p>
           )}
           {jobs.map(job => (
             <div
@@ -1664,69 +1841,12 @@ export default function AutonomousOSPage() {
         <div className="space-y-2">
           {recs.length === 0 && <p className="text-gray-600 text-sm">No recommendations yet.</p>}
           {recs.map(rec => (
-            <div key={rec.id} className="bg-gray-900 border border-gray-800/60 rounded p-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 mb-1 flex-wrap">
-                    <StatusBadge status={rec.status} />
-                    {rec.dry_run === 1 && <DryRunBadge />}
-                    <span className="text-gray-500 text-xs">{rec.recommendation_type.replace(/_/g, ' ')}</span>
-                    <SuspicionBadge score={rec.suspicion_score} />
-                  </div>
-                  <div className="text-gray-200 text-sm font-medium">{rec.title}</div>
-                  <div className="text-gray-500 text-xs mt-0.5 leading-relaxed">{rec.reason}</div>
-                  {rec.candidate && (
-                    <div className="mt-1.5 flex items-center gap-2 text-xs text-gray-600">
-                      <span>
-                        Candidate: <span className="text-gray-400">{rec.candidate.name}</span>
-                        {rec.candidate.sharpe != null && ` · Sharpe ${rec.candidate.sharpe.toFixed(2)}`}
-                      </span>
-                      <button
-                        onClick={() => setTimelineCandidate({ id: rec.candidate!.id, name: rec.candidate!.name })}
-                        className="text-blue-500 hover:text-blue-400 underline text-xs"
-                      >
-                        Timeline
-                      </button>
-                    </div>
-                  )}
-                  {rec.session && (
-                    <div className="mt-0.5 text-xs text-gray-600">
-                      Session: <span className="text-gray-400">{rec.session.id.slice(0, 8)}</span>
-                      {' '}· <span className={
-                        rec.session.degradation === 'DEGRADED' ? 'text-red-400'
-                          : rec.session.degradation === 'WATCH' ? 'text-yellow-400'
-                          : 'text-gray-400'
-                      }>{rec.session.degradation}</span>
-                      {rec.session.total_return != null && ` · Return ${fmtPct(rec.session.total_return)}`}
-                    </div>
-                  )}
-                  <div className="text-gray-700 text-xs mt-1">{fmtTime(rec.created_at)}</div>
-                </div>
-                <div className="flex flex-col gap-1 items-end shrink-0">
-                  {rec.status === 'pending' && (
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => handleReview(rec.id, 'approve')}
-                        className="text-xs px-2 py-1 rounded bg-emerald-900/40 text-emerald-400 hover:bg-emerald-900/60 transition-colors"
-                      >
-                        Approve
-                      </button>
-                      <button
-                        onClick={() => handleReview(rec.id, 'reject')}
-                        className="text-xs px-2 py-1 rounded bg-red-900/40 text-red-400 hover:bg-red-900/60 transition-colors"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  )}
-                  {rec.reviewed_at && (
-                    <div className="text-gray-600 text-xs text-right">
-                      by {rec.reviewed_by}<br />{fmtTime(rec.reviewed_at)}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+            <RecommendationCard
+              key={rec.id}
+              rec={rec}
+              onReview={handleReview}
+              onOpenTimeline={setTimelineCandidate}
+            />
           ))}
         </div>
       )}
