@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
+import { GroupTabs } from '@/components/GroupTabs'
+import { TRADING_TABS } from '@/lib/navGroups'
 import {
   Area,
   AreaChart,
@@ -341,6 +343,7 @@ export default function PaperTradingPage() {
 
   return (
     <div className="min-h-screen bg-gray-950 text-gray-100 p-6">
+      <GroupTabs tabs={TRADING_TABS} />
       {/* ── Header ── */}
       <div className="flex items-center justify-between mb-6">
         <div>

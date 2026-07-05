@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
+import { GroupTabs } from '@/components/GroupTabs'
+import { RESEARCH_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -104,6 +106,7 @@ export default function AlphaLibraryPage() {
 
   return (
     <div className="p-6 space-y-6">
+      <GroupTabs tabs={RESEARCH_TABS} />
       <div className="flex items-start justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white">Alpha Library</h1>

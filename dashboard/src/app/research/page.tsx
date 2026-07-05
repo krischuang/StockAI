@@ -1,7 +1,10 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useEffect, useState } from 'react'
+import { Suspense, useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { GroupTabs } from '@/components/GroupTabs'
+import { RESEARCH_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -60,7 +63,8 @@ const pct = (v: number | null | undefined) =>
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
-export default function ResearchLabPage() {
+function ResearchLabPageInner() {
+  const searchParams = useSearchParams()
   const [strategies, setStrategies] = useState<Strategy[]>([])
   const [loading, setLoading] = useState(true)
   const [showCreate, setShowCreate] = useState(false)
@@ -74,6 +78,11 @@ export default function ResearchLabPage() {
     universe: 'nasdaq100',
     description: '',
   })
+
+  // Deep-link support: /research?new=1 opens the create-strategy form
+  useEffect(() => {
+    if (searchParams.get('new') === '1') setShowCreate(true)
+  }, [searchParams])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -142,6 +151,7 @@ export default function ResearchLabPage() {
 
   return (
     <div className="p-6 max-w-6xl">
+      <GroupTabs tabs={RESEARCH_TABS} />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div>
@@ -370,5 +380,13 @@ export default function ResearchLabPage() {
         </div>
       )}
     </div>
+  )
+}
+
+export default function ResearchLabPage() {
+  return (
+    <Suspense fallback={<div className="p-6 text-gray-500">Loading…</div>}>
+      <ResearchLabPageInner />
+    </Suspense>
   )
 }

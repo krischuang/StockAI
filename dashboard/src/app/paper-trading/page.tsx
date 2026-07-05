@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useCallback, Suspense } from 'react'
 import { useSearchParams } from 'next/navigation'
+import { GroupTabs } from '@/components/GroupTabs'
+import { TRADING_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -32,6 +34,9 @@ interface PaperSession {
   last_step_at: string | null
   last_error: string
   notes: string | null
+  has_warnings?: number
+  origin_classification?: string | null
+  warning_reasons?: string[] | string | null
 }
 
 interface StepMessage {
@@ -145,6 +150,11 @@ function fmtMoney(v: number | null | undefined): string {
 function fmtDate(s: string | null): string {
   if (!s) return '—'
   return s.slice(0, 10)
+}
+function warningReasonsText(reasons: string[] | string | null | undefined): string {
+  if (!reasons) return 'flagged with warnings at discovery'
+  const list = typeof reasons === 'string' ? (() => { try { return JSON.parse(reasons) } catch { return [] } })() : reasons
+  return Array.isArray(list) && list.length ? list.join('; ') : 'flagged with warnings at discovery'
 }
 
 // ── Sub-components ─────────────────────────────────────────────────────────────
@@ -294,6 +304,14 @@ function SessionDetail({ detail, onRunStep }: {
       {session.last_error && (
         <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-xs text-red-300">
           <span className="font-semibold">Last step error:</span> {session.last_error}
+        </div>
+      )}
+
+      {/* Flagged at discovery — auto-promoted with warnings, not blocked */}
+      {!!session.has_warnings && (
+        <div className="bg-yellow-900/20 border border-yellow-800/50 rounded px-3 py-2 text-xs text-yellow-300">
+          <span className="font-semibold">⚠ Auto-promoted with warnings:</span>{' '}
+          {warningReasonsText(session.warning_reasons)}
         </div>
       )}
 
@@ -766,6 +784,7 @@ function PaperTradingPageInner() {
 
   return (
     <div className="min-h-screen bg-gray-950 text-white p-6">
+      <GroupTabs tabs={TRADING_TABS} />
       {showModal && (
         <StartSessionModal
           onClose={() => setShowModal(false)}
@@ -858,8 +877,16 @@ function PaperTradingPageInner() {
                   }`}
                 >
                   <div className="self-center min-w-0">
-                    <div className="text-white text-xs font-medium truncate">
+                    <div className="text-white text-xs font-medium truncate flex items-center gap-1.5">
                       {s.candidate_name ?? `Session ${s.id.slice(0, 8)}…`}
+                      {!!s.has_warnings && (
+                        <span
+                          className="text-yellow-400 text-xs shrink-0"
+                          title={`Flagged at discovery — ${warningReasonsText(s.warning_reasons)}`}
+                        >
+                          ⚠
+                        </span>
+                      )}
                     </div>
                     <div className="text-gray-500 text-xs truncate">
                       {[

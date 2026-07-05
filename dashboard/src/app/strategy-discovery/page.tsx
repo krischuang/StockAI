@@ -1,6 +1,8 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
+import { GroupTabs } from '@/components/GroupTabs'
+import { RESEARCH_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -1035,6 +1037,7 @@ export default function StrategyDiscoveryPage() {
 
   return (
     <div className="min-h-screen bg-gray-950 text-white p-6">
+      <GroupTabs tabs={RESEARCH_TABS} />
       {showModal && <RunModal onClose={() => setShowModal(false)} onStart={startRun} />}
 
       {/* Header */}

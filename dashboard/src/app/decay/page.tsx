@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { formatSydneyDate, formatSydneyDateTime } from '@/lib/datetime'
+import { GroupTabs } from '@/components/GroupTabs'
+import { RESEARCH_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -190,6 +192,7 @@ export default function DecayPage() {
 
   return (
     <div className="p-6 space-y-6">
+      <GroupTabs tabs={RESEARCH_TABS} />
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>

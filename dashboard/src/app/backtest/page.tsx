@@ -1,7 +1,8 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useState } from 'react'
+import { Suspense, useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
 import {
   Area,
   AreaChart,
@@ -387,7 +388,9 @@ function OscTooltip({ active, payload, label }: { active?: boolean; payload?: an
 
 type SortKey = keyof BacktestMetrics
 
-export default function BacktestPage() {
+function BacktestPageInner() {
+  const searchParams = useSearchParams()
+
   // ── Shared config ─────────────────────────────────────────────────────────
   const [symbol,         setSymbol]         = useState('AAPL')
   const [startDate,      setStartDate]      = useState(() => nYearsAgoISO(2))
@@ -396,6 +399,12 @@ export default function BacktestPage() {
   const [commission,     setCommission]     = useState(0.001)
   const [slippage,       setSlippage]       = useState(0.001)
   const [showAdvanced,   setShowAdvanced]   = useState(false)
+
+  // ── Deep-link support: /backtest?symbol=X prefills the single-symbol field ──
+  useEffect(() => {
+    const sym = searchParams.get('symbol')?.toUpperCase().trim()
+    if (sym) setSymbol(sym)
+  }, [searchParams])
 
   // ── Mode ──────────────────────────────────────────────────────────────────
   const [mode,          setMode]          = useState<Mode>('single')
@@ -2037,5 +2046,13 @@ export default function BacktestPage() {
       })()}
 
     </div>
+  )
+}
+
+export default function BacktestPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-gray-950 text-gray-500 p-6">Loading…</div>}>
+      <BacktestPageInner />
+    </Suspense>
   )
 }

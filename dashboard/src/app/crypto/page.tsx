@@ -16,6 +16,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { GroupTabs } from '@/components/GroupTabs'
+import { WATCHLIST_TABS } from '@/lib/navGroups'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -619,6 +621,7 @@ export default function CryptoPage() {
 
   return (
     <div className="min-h-screen bg-gray-950 text-gray-100 p-6">
+      <GroupTabs tabs={WATCHLIST_TABS} />
       {/* ── Header ── */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <div>

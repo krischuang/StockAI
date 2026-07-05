@@ -3,6 +3,8 @@
 import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import { formatSydneyTime } from '@/lib/datetime'
+import { GroupTabs } from '@/components/GroupTabs'
+import { TRADING_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -165,6 +167,7 @@ export default function LiveTradingPage() {
 
   return (
     <div className="p-6 space-y-6">
+      <GroupTabs tabs={TRADING_TABS} />
       <div>
         <h1 className="text-2xl font-bold text-white">Live Trading</h1>
         <p className="text-gray-500 text-sm mt-1">Deploy approved strategies to live brokers with real capital</p>

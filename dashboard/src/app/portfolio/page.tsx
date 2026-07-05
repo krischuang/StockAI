@@ -10,6 +10,8 @@ import {
   Tooltip,
 } from 'recharts'
 import { formatSydneyTime } from '@/lib/datetime'
+import { GroupTabs } from '@/components/GroupTabs'
+import { PORTFOLIO_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -130,6 +132,7 @@ export default function PortfolioBuilderPage() {
 
   return (
     <div className="p-6 max-w-6xl">
+      <GroupTabs tabs={PORTFOLIO_TABS} />
       {/* Header */}
       <div className="mb-6">
         <h1 className="text-2xl font-bold">Portfolio Builder</h1>

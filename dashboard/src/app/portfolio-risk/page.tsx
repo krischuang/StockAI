@@ -4,6 +4,8 @@ import { useEffect, useState, useCallback } from 'react'
 import {
   AreaChart, Area, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
+import { GroupTabs } from '@/components/GroupTabs'
+import { PORTFOLIO_TABS } from '@/lib/navGroups'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -176,6 +178,7 @@ export default function PortfolioRiskPage() {
 
   return (
     <div className="p-6 space-y-6 max-w-7xl">
+      <GroupTabs tabs={PORTFOLIO_TABS} />
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
