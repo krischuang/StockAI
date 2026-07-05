@@ -1029,20 +1029,38 @@ def get_alpha_job(job_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def get_latest_alpha_job() -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM alpha_gen_jobs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_alpha_jobs(limit: int = 20) -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM alpha_gen_jobs ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def save_alpha_candidate(job_id: str | None, formula_str: str, complexity: int, depth: int,
                          universe: str, quality_score: float | None = None,
-                         warnings: list[str] | None = None, error: str | None = None) -> str:
+                         warnings: list[str] | None = None, error: str | None = None,
+                         stages: list[dict] | None = None) -> str:
     aid = str(uuid.uuid4())
     with _connect() as conn:
         try:
             conn.execute(
                 """INSERT INTO alpha_candidates
                    (id, job_id, formula_str, complexity, depth, universe, quality_score,
-                    warnings, error, generated_at, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    warnings, error, generated_at, status, stages)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (aid, job_id, formula_str, complexity, depth, universe, quality_score,
                  json.dumps(warnings or []), error, now_syd_iso(),
-                 "backtested" if quality_score is not None else "generated"),
+                 "backtested" if quality_score is not None else "generated",
+                 json.dumps(stages) if stages is not None else None),
             )
         except Exception:
             # Formula already exists — return existing id
@@ -1144,9 +1162,15 @@ def get_alpha_candidate(alpha_id: str) -> dict | None:
 
 def update_alpha_status(alpha_id: str, status: str) -> None:
     with _connect() as conn:
-        conn.execute(
-            "UPDATE alpha_candidates SET status=? WHERE id=?", (status, alpha_id)
-        )
+        if status == "promoted":
+            conn.execute(
+                "UPDATE alpha_candidates SET status=?, promoted_at=? WHERE id=?",
+                (status, now_syd_iso(), alpha_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE alpha_candidates SET status=? WHERE id=?", (status, alpha_id)
+            )
 
 
 def get_alpha_formula_strings(universe: str) -> list[str]:
