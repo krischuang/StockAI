@@ -31,6 +31,7 @@ anthropic>=0.28
 python-dotenv>=1.0
 python-dateutil>=2.9
 tqdm>=4.66
+python-dotenv>=1.0
 
 # Testing
 pytest>=8.0
