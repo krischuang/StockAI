@@ -5066,21 +5066,34 @@ def recommendation_exists_today(candidate_id: str | None, recommendation_type: s
 def get_strategy_candidates_created_today(
     exclude_run_id: str | None = None, exclude_dry_run: bool = True
 ) -> list[dict]:
-    """All strategy_candidates created today (any run), for same-day duplicate-signature checks."""
-    today = today_syd().isoformat()
-    conditions = ["created_at LIKE ?"]
-    params: list = [f"{today}%"]
+    """All strategy_candidates created today (Sydney calendar date), for same-day duplicate-signature checks.
+
+    created_at may be stored as a Sydney-offset ISO string (normal path, via
+    now_syd_iso()) or as a naive UTC string (legacy rows / raw inserts, same
+    ambiguity parse_syd() already exists to resolve). A raw `created_at LIKE
+    'YYYY-MM-DD%'` prefix match against today_syd() silently misses rows
+    whenever the naive-UTC and Sydney calendar dates diverge (i.e. every day,
+    for the ~10-11 hours Sydney is ahead of UTC), so we parse each timestamp
+    with parse_syd() instead of comparing raw string prefixes.
+    """
+    today = today_syd()
+    conditions = []
+    params: list = []
     if exclude_run_id:
         conditions.append("run_id != ?")
         params.append(exclude_run_id)
     if exclude_dry_run:
         conditions.append("(dry_run=0 OR dry_run IS NULL)")
-    where = " AND ".join(conditions)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     with _connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM strategy_candidates WHERE {where}", params
+            f"SELECT * FROM strategy_candidates {where}", params
         ).fetchall()
-    return [_row_to_dict(r) for r in rows]
+    candidates = [_row_to_dict(r) for r in rows]
+    return [
+        c for c in candidates
+        if c.get("created_at") and parse_syd(c["created_at"]).date() == today
+    ]
 
 
 def get_shadow_sessions_for_strategy(strategy_id: str, status: str | None = None) -> list[dict]:
