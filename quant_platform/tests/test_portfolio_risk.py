@@ -22,13 +22,6 @@ from quant_platform.portfolio_risk.risk_limits import (
 )
 
 
-@pytest.fixture()
-def db(tmp_path):
-    db_path = tmp_path / "test_portfolio_risk.db"
-    database.init(str(db_path))
-    yield database
-
-
 def _tracker(**limit_overrides) -> ExposureTracker:
     limits = PortfolioRiskLimits(**limit_overrides)
     return ExposureTracker(limits, starting_equity=100_000)

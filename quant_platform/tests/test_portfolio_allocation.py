@@ -1,7 +1,6 @@
 """Tests for the Phase 5.0 portfolio capital allocator."""
 from __future__ import annotations
 
-import sqlite3
 import sys
 import uuid
 from pathlib import Path
@@ -22,28 +21,14 @@ from quant_platform.portfolio_risk.allocator import (
 from quant_platform.portfolio_risk.risk_limits import PortfolioRiskLimits
 from quant_platform.execution import ibkr_paper_pipeline
 from quant_platform.strategy_discovery.definitions import StrategyStatus
-
-
-@pytest.fixture()
-def db(tmp_path):
-    db_path = tmp_path / "test_portfolio_allocation.db"
-    database.init(str(db_path))
-    yield database
+from quant_platform.tests.factories import insert_strategy_candidate
 
 
 def _insert_candidate(db, status: str = "IB_PAPER_ACTIVE", universe: str = "sp500_top50") -> str:
-    cid = str(uuid.uuid4())
-    conn = sqlite3.connect(db._DB_PATH)
-    conn.execute(
-        """INSERT INTO strategy_candidates
-           (id, run_id, name, universe, factors, rules, template, status,
-            filter_passed, dry_run, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))""",
-        (cid, str(uuid.uuid4()), "Strat", universe, "[]", "{}", "RSI_MEAN_REVERSION", status, 1, 0),
+    return insert_strategy_candidate(
+        universe=universe, status=status,
+        template="RSI_MEAN_REVERSION", ranking_score=None,
     )
-    conn.commit()
-    conn.close()
-    return cid
 
 
 def _passing_profitability(**overrides) -> dict:

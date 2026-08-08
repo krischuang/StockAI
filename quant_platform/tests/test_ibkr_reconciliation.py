@@ -31,20 +31,15 @@ _YF_STUB = MagicMock()
 _YF_STUB.download.return_value = pd.DataFrame()
 sys.modules.setdefault("yfinance", _YF_STUB)
 
-from quant_platform.core import database
-from quant_platform.core.timeutils import now_syd, today_syd
+from quant_platform.core.timeutils import today_syd
 from quant_platform.execution import ibkr_paper_pipeline as pipe
 from quant_platform.execution.adapters import IBKRLiveBrokerAdapter
 from quant_platform.execution.brokers.base import (
     Account, Order, OrderSide, OrderStatus, OrderType, Position,
 )
-
-
-@pytest.fixture()
-def db(tmp_path):
-    db_path = tmp_path / "test_ibkr_recon.db"
-    database.init(str(db_path))
-    yield database
+from quant_platform.tests.factories import (
+    insert_strategy_candidate, make_ibkr_decision, save_filled_ibkr_order,
+)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -86,45 +81,13 @@ def _mock_svc(approved: bool = True, status: OrderStatus = OrderStatus.FILLED, o
     return svc
 
 
-def _make_decision(db, strategy_id: str = None, symbol: str = "AAPL", trading_date: str = None) -> dict:
-    strategy_id = strategy_id or str(uuid.uuid4())
-    trading_date = trading_date or today_syd().isoformat()
-    decision = {
-        "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
-        "symbol": symbol, "signal": "BUY", "signal_version": "1",
-        "target_position": 10, "current_position": 0, "order_side": "buy",
-        "quantity": 10, "estimated_price": 100.0, "risk_result": {},
-        "status": "generated", "reason": "",
-        "idempotency_key": pipe._idempotency_key(strategy_id, trading_date, symbol, "BUY", "1"),
-    }
-    decision["id"] = db.save_ibkr_paper_decision(decision)
-    return decision
-
-
-def _insert_candidate(db, *, name="Strat", universe="FAANG", status="IB_PAPER_ACTIVE") -> str:
-    import json
-    import sqlite3
-    cid = str(uuid.uuid4())
-    conn = sqlite3.connect(db._DB_PATH)
-    conn.execute(
-        """INSERT INTO strategy_candidates
-           (id, run_id, name, universe, factors, rules, template, status,
-            filter_passed, dry_run, created_at, ranking_score)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, datetime('now'), 1.0)""",
-        (cid, str(uuid.uuid4()), name, universe, "[]", "{}", "test_template", status),
-    )
-    conn.commit()
-    conn.close()
-    return cid
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Account safety — non-DU account blocks submission
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestAccountSafety:
     def test_non_du_account_blocks_submission(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter(account_id="U1234567")  # live-style account id
         svc = _mock_svc()
 
@@ -137,7 +100,7 @@ class TestAccountSafety:
         assert stored["status"] == "rejected_account_safety"
 
     def test_du_account_proceeds_to_submission(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter(account_id="DU9999999")
         svc = _mock_svc()
 
@@ -154,7 +117,7 @@ class TestAccountSafety:
 class TestKillSwitch:
     def test_kill_switch_blocks_submission(self, db, monkeypatch):
         monkeypatch.setattr(pipe, "kill_switch_active", lambda: True)
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter()
         svc = _mock_svc()
 
@@ -168,7 +131,7 @@ class TestKillSwitch:
 
     def test_kill_switch_blocks_decision_generation(self, db, monkeypatch):
         monkeypatch.setattr(pipe, "kill_switch_active", lambda: True)
-        cid = _insert_candidate(db)
+        cid = insert_strategy_candidate()
         candidate = db.get_strategy_candidate(cid)
         adapter = _mock_adapter()
 
@@ -184,7 +147,7 @@ class TestKillSwitch:
 
 class TestDuplicateProtection:
     def test_no_duplicate_order_same_strategy_symbol_date(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter()
         svc = _mock_svc()
 
@@ -203,7 +166,7 @@ class TestDuplicateProtection:
         'generated' decisions from the DB) — the second pass must submit
         nothing new.
         """
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter()
         svc = _mock_svc()
 
@@ -225,7 +188,7 @@ class TestDuplicateProtection:
         assert svc.submit.call_count == 1
 
     def test_db_unique_constraint_blocks_duplicate_order_row(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         order_id_1 = db.save_ibkr_paper_order({
             "decision_id": decision["id"], "strategy_id": decision["strategy_id"],
             "trading_date": decision["trading_date"], "symbol": decision["symbol"],
@@ -248,7 +211,7 @@ class TestDuplicateProtection:
 
 class TestAuthGate:
     def test_unauthenticated_gateway_blocks_submission(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter(authenticated=False)
         svc = _mock_svc()
 
@@ -262,7 +225,7 @@ class TestAuthGate:
         # The market-hours gate runs before the auth gate and reads the wall
         # clock; pin it open so this test is deterministic outside NYSE hours.
         monkeypatch.setattr(pipe, "_is_market_hours", lambda cfg=None: True)
-        cid = _insert_candidate(db)
+        cid = insert_strategy_candidate()
         candidate = db.get_strategy_candidate(cid)
         adapter = _mock_adapter(authenticated=False)
 
@@ -272,7 +235,7 @@ class TestAuthGate:
         assert decisions[0]["status"] == "rejected_auth"
 
     def test_gateway_unreachable_blocks_submission(self, db):
-        decision = _make_decision(db)
+        decision = make_ibkr_decision()
         adapter = _mock_adapter()
         adapter.health.side_effect = ConnectionError("gateway down")
         svc = _mock_svc()
@@ -292,7 +255,7 @@ class TestSync:
     def test_sync_marks_no_longer_open_order_as_filled(self, db):
         strategy_id = str(uuid.uuid4())
         trading_date = today_syd().isoformat()
-        decision = _make_decision(db, strategy_id=strategy_id, trading_date=trading_date)
+        decision = make_ibkr_decision(strategy_id=strategy_id, trading_date=trading_date)
         order_id = db.save_ibkr_paper_order({
             "decision_id": decision["id"], "strategy_id": strategy_id,
             "trading_date": trading_date, "symbol": "AAPL", "signal_version": "1",
@@ -314,7 +277,7 @@ class TestSync:
     def test_sync_leaves_still_open_order_unchanged(self, db):
         strategy_id = str(uuid.uuid4())
         trading_date = today_syd().isoformat()
-        decision = _make_decision(db, strategy_id=strategy_id, trading_date=trading_date)
+        decision = make_ibkr_decision(strategy_id=strategy_id, trading_date=trading_date)
         db.save_ibkr_paper_order({
             "decision_id": decision["id"], "strategy_id": strategy_id,
             "trading_date": trading_date, "symbol": "AAPL", "signal_version": "1",
@@ -353,25 +316,10 @@ class TestSync:
 
 class TestReconciliation:
     def _filled_order(self, db, strategy_id, symbol, qty, side, price="100.0"):
-        trading_date = today_syd().isoformat()
-        decision = {
-            "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
-            "symbol": symbol, "signal": "BUY" if side == "buy" else "SELL", "signal_version": "1",
-            "target_position": qty, "current_position": 0, "order_side": side,
-            "quantity": qty, "estimated_price": float(price), "risk_result": {},
-            "status": "submitted", "reason": "",
-            "idempotency_key": pipe._idempotency_key(strategy_id, trading_date, symbol, side, "1"),
-        }
-        decision["id"] = db.save_ibkr_paper_decision(decision)
-        db.save_ibkr_paper_order({
-            "decision_id": decision["id"], "strategy_id": strategy_id, "trading_date": trading_date,
-            "symbol": symbol, "signal_version": "1", "broker_order_id": "b-" + decision["id"][:8],
-            "local_order_id": str(uuid.uuid4()), "status": "filled",
-        })
-        return decision
+        return save_filled_ibkr_order(strategy_id, symbol, side, qty, float(price))
 
     def test_reconciliation_passes_when_positions_match(self, db):
-        cid = _insert_candidate(db)
+        cid = insert_strategy_candidate()
         self._filled_order(db, cid, "AAPL", 10, "buy")
         adapter = _mock_adapter()
         adapter.get_position.return_value = Position(
@@ -385,7 +333,7 @@ class TestReconciliation:
         assert result["mismatches"] == []
 
     def test_reconciliation_fails_when_positions_mismatch(self, db):
-        cid = _insert_candidate(db)
+        cid = insert_strategy_candidate()
         self._filled_order(db, cid, "AAPL", 10, "buy")
         adapter = _mock_adapter()
         adapter.get_position.return_value = Position(
@@ -408,7 +356,7 @@ class TestReconciliation:
         pause the strategy and emit IBKR_RECONCILIATION_FAILED."""
         from quant_platform.autonomous.orchestrator import PipelineOrchestrator
 
-        cid = _insert_candidate(db, status="IB_PAPER_ACTIVE")
+        cid = insert_strategy_candidate(status="IB_PAPER_ACTIVE")
         self._filled_order(db, cid, "AAPL", 10, "buy")
 
         adapter = _mock_adapter()
@@ -441,7 +389,7 @@ class TestReconciliation:
 
 class TestDegradedStrategiesBlocked:
     def test_ib_paper_paused_status_blocks_decision_generation(self, db):
-        cid = _insert_candidate(db, status="IB_PAPER_PAUSED")
+        cid = insert_strategy_candidate(status="IB_PAPER_PAUSED")
         candidate = db.get_strategy_candidate(cid)
         adapter = _mock_adapter()
 
@@ -451,7 +399,7 @@ class TestDegradedStrategiesBlocked:
         assert decisions[0]["status"] == "rejected_degraded"
 
     def test_degraded_lifecycle_blocks_decision_generation(self, db):
-        cid = _insert_candidate(db, status="IB_PAPER_ACTIVE")
+        cid = insert_strategy_candidate(status="IB_PAPER_ACTIVE")
         db.upsert_lifecycle(cid, status="degraded")
         candidate = db.get_strategy_candidate(cid)
         adapter = _mock_adapter()
@@ -462,7 +410,7 @@ class TestDegradedStrategiesBlocked:
         assert decisions[0]["status"] == "rejected_degraded"
 
     def test_watchlist_lifecycle_blocks_eligibility(self, db):
-        cid = _insert_candidate(db, status="PAPER_TRADING")
+        cid = insert_strategy_candidate(status="PAPER_TRADING")
         db.upsert_lifecycle(cid, status="watchlist")
         candidate = db.get_strategy_candidate(cid)
 

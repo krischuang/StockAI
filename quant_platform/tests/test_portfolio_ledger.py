@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sys
-import uuid
 from pathlib import Path
 
 import pytest
@@ -13,33 +12,13 @@ if str(ROOT) not in sys.path:
 
 from quant_platform.core import database
 from quant_platform.portfolio_risk import ledger
-
-
-@pytest.fixture()
-def db(tmp_path):
-    db_path = tmp_path / "test_portfolio_ledger.db"
-    database.init(str(db_path))
-    yield database
+from quant_platform.tests.factories import save_filled_ibkr_order
 
 
 def _save_filled_order(strategy_id: str, symbol: str, side: str, quantity: float, price: float,
                         trading_date: str = "2026-07-02") -> tuple[str, str]:
     """Insert a decision + a matching *filled* order, return (decision_id, order_id)."""
-    idem_key = str(uuid.uuid4())
-    decision = {
-        "strategy_id": strategy_id, "trading_date": trading_date, "symbol": symbol,
-        "signal": "BUY" if side == "buy" else "SELL", "signal_version": "1",
-        "target_position": quantity if side == "buy" else 0, "current_position": 0,
-        "order_side": side, "quantity": quantity, "estimated_price": price,
-        "risk_result": {}, "status": "submitted", "reason": "", "idempotency_key": idem_key,
-    }
-    decision_id = database.save_ibkr_paper_decision(decision)
-    order_id = database.save_ibkr_paper_order({
-        "decision_id": decision_id, "strategy_id": strategy_id, "trading_date": trading_date,
-        "symbol": symbol, "signal_version": "1", "broker_order_id": f"b-{uuid.uuid4()}",
-        "local_order_id": str(uuid.uuid4()), "status": "filled", "raw_response": {},
-    })
-    return decision_id, order_id
+    return save_filled_ibkr_order(strategy_id, symbol, side, quantity, price, trading_date)
 
 
 class TestMaterializeNewFills:

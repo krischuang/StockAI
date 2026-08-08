@@ -28,7 +28,6 @@ Properties proven, one test class per property:
 from __future__ import annotations
 
 import json
-import sqlite3
 import sys
 import uuid
 from pathlib import Path
@@ -58,6 +57,8 @@ from quant_platform.execution.modes import TradingMode
 from quant_platform.portfolio_risk import ledger as portfolio_ledger
 from quant_platform.portfolio_risk.ledger import ENTRY_COMMISSION, ENTRY_FILL
 from quant_platform.portfolio_risk.risk_limits import ExposureTracker, PortfolioRiskLimits
+from quant_platform.tests.factories import insert_strategy_candidate as _insert_candidate
+from quant_platform.tests.factories import make_ibkr_decision as _make_decision
 
 
 # ── Shared fixtures / helpers ──────────────────────────────────────────────────
@@ -108,42 +109,6 @@ def _mock_svc(approved: bool = True, status: OrderStatus = OrderStatus.FILLED,
     result.safety = safety
     svc.submit.return_value = result
     return svc
-
-
-def _make_decision(strategy_id: str | None = None, symbol: str = "AAPL",
-                    trading_date: str | None = None, quantity: float = 10,
-                    estimated_price: float = 100.0, order_side: str = "buy",
-                    signal_version: str = "1") -> dict:
-    strategy_id = strategy_id or str(uuid.uuid4())
-    trading_date = trading_date or today_syd().isoformat()
-    decision = {
-        "id": str(uuid.uuid4()), "strategy_id": strategy_id, "trading_date": trading_date,
-        "symbol": symbol, "signal": "BUY" if order_side == "buy" else "SELL",
-        "signal_version": signal_version,
-        "target_position": quantity, "current_position": 0, "order_side": order_side,
-        "quantity": quantity, "estimated_price": estimated_price, "risk_result": {},
-        "status": "generated", "reason": "",
-        "idempotency_key": pipe._idempotency_key(strategy_id, trading_date, symbol,
-                                                  "BUY" if order_side == "buy" else "SELL",
-                                                  signal_version),
-    }
-    decision["id"] = database.save_ibkr_paper_decision(decision)
-    return decision
-
-
-def _insert_candidate(*, name: str = "Strat", universe: str = "FAANG", status: str = "IB_PAPER_ACTIVE") -> str:
-    cid = str(uuid.uuid4())
-    conn = sqlite3.connect(database._DB_PATH)
-    conn.execute(
-        """INSERT INTO strategy_candidates
-           (id, run_id, name, universe, factors, rules, template, status,
-            filter_passed, dry_run, created_at, ranking_score)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, datetime('now'), 1.0)""",
-        (cid, str(uuid.uuid4()), name, universe, "[]", "{}", "test_template", status),
-    )
-    conn.commit()
-    conn.close()
-    return cid
 
 
 def _fill_order(strategy_id: str, symbol: str, trading_date: str, *, quantity: float,
