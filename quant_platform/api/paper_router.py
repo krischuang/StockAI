@@ -120,7 +120,7 @@ def get_session_equity(session_id: str, days: int = 365):
 @paper_router.get("/sessions/{session_id}/trades")
 def get_session_trades(session_id: str, limit: int = 200):
     _require_session(session_id)
-    trades = database.get_paper_trades(session_id, limit=limit)
+    trades = database.get_manual_paper_trades(session_id, limit=limit)
     return {"session_id": session_id, "trades": trades}
 
 

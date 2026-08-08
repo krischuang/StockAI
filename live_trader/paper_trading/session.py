@@ -135,7 +135,7 @@ class PaperTradingSession:
     def _compute_cash(self, db: object) -> float:
         """Recompute cash from trade history: start - buys + sells."""
         from quant_platform.core import database as _db_mod
-        trades = _db_mod.get_paper_trades(self.session_id, limit=10_000)
+        trades = _db_mod.get_manual_paper_trades(self.session_id, limit=10_000)
         cash = self.starting_capital
         for t in reversed(trades):  # oldest first
             if t["action"] == "buy":
@@ -146,7 +146,7 @@ class PaperTradingSession:
 
     def _compute_realized_pnl(self, db: object) -> float:
         from quant_platform.core import database as _db_mod
-        trades = _db_mod.get_paper_trades(self.session_id, limit=10_000)
+        trades = _db_mod.get_manual_paper_trades(self.session_id, limit=10_000)
         return sum(t["pnl"] for t in trades if t["pnl"] is not None)
 
     # ------------------------------------------------------------------ #
@@ -159,7 +159,7 @@ class PaperTradingSession:
 
     def _get_positions_dict(self, db: object) -> dict[str, dict]:
         from quant_platform.core import database as _db_mod
-        rows = _db_mod.get_paper_positions(self.session_id)
+        rows = _db_mod.get_manual_paper_positions(self.session_id)
         return {r["symbol"]: r for r in rows}
 
     def buy(self, symbol: str, shares: float, price: float,
@@ -243,7 +243,7 @@ class PaperTradingSession:
 
     def get_summary(self, prices: dict[str, float]) -> SessionSummary:
         db = _db()
-        raw_positions = db.get_paper_positions(self.session_id)
+        raw_positions = db.get_manual_paper_positions(self.session_id)
 
         pos_summaries: list[PositionSummary] = []
         market_value = 0.0
@@ -273,7 +273,7 @@ class PaperTradingSession:
         equity = self._cash + market_value
         total_return_pct = (equity - self.starting_capital) / self.starting_capital * 100
 
-        trades = db.get_paper_trades(self.session_id, limit=10_000)
+        trades = db.get_manual_paper_trades(self.session_id, limit=10_000)
 
         return SessionSummary(
             session_id=self.session_id,

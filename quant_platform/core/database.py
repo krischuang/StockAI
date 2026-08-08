@@ -863,7 +863,12 @@ def upsert_paper_position(session_id: str, symbol: str, shares: float,
             )
 
 
-def get_paper_positions(session_id: str) -> list[dict]:
+def get_manual_paper_positions(session_id: str) -> list[dict]:
+    """Positions of a *manual* (live_trader) paper session — the paper_positions
+    table written by upsert_paper_position(), not paper_trading_positions.
+    Named to match get_manual_paper_session(); the similarly named
+    get_paper_positions() serves the separate paper_trading_* family.
+    """
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM paper_positions WHERE session_id=?", (session_id,)
@@ -887,7 +892,11 @@ def log_paper_trade(session_id: str, symbol: str, action: str, shares: float,
     return tid
 
 
-def get_paper_trades(session_id: str, limit: int = 500) -> list[dict]:
+def get_manual_paper_trades(session_id: str, limit: int = 500) -> list[dict]:
+    """Trade log of a *manual* (live_trader) paper session — the paper_trades_log
+    table written by log_paper_trade(), not paper_trading_trades. Rows are
+    newest-first and carry action/shares/price/commission/pnl columns.
+    """
     with _connect() as conn:
         rows = conn.execute(
             """SELECT * FROM paper_trades_log WHERE session_id=?
@@ -2441,54 +2450,6 @@ def _upgrade_schema_ibkr(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_alpha_alerts_strategy
             ON alpha_tracking_alerts(strategy_id, created_at DESC);
     """)
-
-
-# ── Execution audit trail ─────────────────────────────────────────────────────
-
-def save_execution_audit(record: dict) -> str:
-    rid = record.get("request_id") or str(uuid.uuid4())
-    with _connect() as conn:
-        conn.execute(
-            """INSERT OR REPLACE INTO execution_audit
-               (request_id, strategy_id, trading_mode, broker_adapter, account_id,
-                symbol, side, quantity, order_type, safety_approved, rejection_reason,
-                submitted_to_broker, broker_order_id, timestamp)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (rid,
-             record.get("strategy_id", ""),
-             record.get("trading_mode", ""),
-             record.get("broker_adapter", ""),
-             record.get("account_id", ""),
-             record.get("symbol", ""),
-             record.get("side", ""),
-             record.get("quantity", 0),
-             record.get("order_type", ""),
-             1 if record.get("safety_approved") else 0,
-             record.get("rejection_reason", ""),
-             1 if record.get("submitted_to_broker") else 0,
-             record.get("broker_order_id", ""),
-             now_syd_iso()),
-        )
-    return rid
-
-
-def get_execution_audit(
-    limit: int = 100,
-    strategy_id: str | None = None,
-    symbol: str | None = None,
-) -> list[dict]:
-    with _connect() as conn:
-        conditions, params = [], []
-        if strategy_id:
-            conditions.append("strategy_id = ?"); params.append(strategy_id)
-        if symbol:
-            conditions.append("symbol = ?"); params.append(symbol)
-        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-        rows = conn.execute(
-            f"SELECT * FROM execution_audit {where} ORDER BY timestamp DESC LIMIT ?",
-            params + [limit],
-        ).fetchall()
-    return [_row_to_dict(r) for r in rows]
 
 
 # ── Alpha tracking state ──────────────────────────────────────────────────────

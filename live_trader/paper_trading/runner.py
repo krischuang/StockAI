@@ -170,7 +170,7 @@ class _SessionPortfolioAdapter:
 
     def _refresh(self) -> None:
         from quant_platform.core import database
-        rows = database.get_paper_positions(self._session.session_id)
+        rows = database.get_manual_paper_positions(self._session.session_id)
         self.positions = {
             r["symbol"]: _FakePosition(r["symbol"], r["shares"], r["avg_cost"])
             for r in rows
