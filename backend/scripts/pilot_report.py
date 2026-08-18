@@ -86,7 +86,7 @@ def _in_scope_candidates() -> list[dict]:
 # whole funnel, not just the tail end of it — is the pilot on Day 0 (expected
 # empty), are strategies stuck earlier in the pipeline, or has something been
 # rejected/degraded along the way. Bucketing mirrors the same precedence used
-# by dashboard/src/app/registry/page.tsx's candidateDisplayStage() for
+# by src/app/registry/page.tsx's candidateDisplayStage() (repository root) for
 # consistency across the whole system, split further into IBKR_ELIGIBLE vs
 # IBKR_ACTIVE since that distinction is exactly what's being diagnosed here.
 

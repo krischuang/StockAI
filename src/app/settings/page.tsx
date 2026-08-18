@@ -86,7 +86,7 @@ export default function SettingsPage() {
       <Card title="Risk & Governance Thresholds">
         <p className="text-gray-500 text-xs">
           Position limits, drawdown thresholds, and governance rules are defined in{' '}
-          <code className="text-gray-400">quant_platform/config.yaml</code> (risk and governance
+          <code className="text-gray-400">backend/quant_platform/config.yaml</code> (risk and governance
           sections). Live values for the current portfolio are visible on the{' '}
           <a href="/portfolio-risk" className="text-blue-400 hover:underline">Portfolio → Risk</a> tab.
         </p>

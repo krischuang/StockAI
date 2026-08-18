@@ -3,10 +3,15 @@ FROM node:20-slim AS base
 RUN corepack enable
 
 WORKDIR /app
-COPY dashboard/package.json dashboard/pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
-COPY dashboard/. .
+# The React app lives at the repository root (backend/ holds the Python
+# platform) — copy only the frontend's own files, not the whole build
+# context, so the image doesn't drag in backend/ source.
+COPY next.config.ts tsconfig.json postcss.config.mjs tailwind.config.ts eslint.config.mjs ./
+COPY .prettierrc .prettierignore ./
+COPY src ./src
 
 # Next.js inlines NEXT_PUBLIC_* vars into the client bundle at build time, so
 # this must be passed as a build ARG (not a runtime `environment:` entry) —

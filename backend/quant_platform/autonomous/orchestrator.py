@@ -3202,8 +3202,8 @@ def _synthesize_cycle_status(latest_job: dict | None, ibkr_health: dict | None, 
     One sentence summarising: did the last cycle complete, is IBKR paper
     trading healthy, and is anything waiting on a human — the exact
     supervision-first framing the dashboard is built around (see
-    dashboard/src/app/autonomous-os/page.tsx). Composed from data already
-    computed above, not a new data source.
+    src/app/autonomous-os/page.tsx at the repository root). Composed from
+    data already computed above, not a new data source.
     """
     parts: list[str] = []
 

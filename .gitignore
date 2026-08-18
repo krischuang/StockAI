@@ -9,11 +9,13 @@ dist/
 build/
 
 # Data & state
-live_trader/state/
-live_trader/reports/
-backtesting_engine/results/
-quant_platform/state/
+backend/live_trader/state/
+backend/live_trader/reports/
+backend/backtesting_engine/results/
+backend/quant_platform/state/
 *.db
+*.db-shm
+*.db-wal
 
 # Environment & secrets
 .env
@@ -40,11 +42,11 @@ Thumbs.db
 .ruff_cache/
 .pytest_cache/
 
-# Node / dashboard
-dashboard/node_modules/
-dashboard/.next/
-dashboard/tsconfig.tsbuildinfo
-dashboard/next-env.d.ts
+# Node (React app now lives at the repository root)
+node_modules/
+.next/
+tsconfig.tsbuildinfo
+next-env.d.ts
 # pnpm virtual store (local, not committed)
 .pnpm-store/
 

@@ -8,7 +8,7 @@ A professional quantitative investment platform built for systematic strategy re
 
 ```
 ┌───────────────────────────────────────────────────────────────────────┐
-│                          quant_platform/                              │
+│                    backend/quant_platform/                            │
 │                                                                       │
 │  alpha_engine/ ──► factors/ ──► governance/ ──► execution/            │
 │  (discovery)      (registry)    (lifecycle)     (orders + safety)     │
@@ -23,10 +23,10 @@ A professional quantitative investment platform built for systematic strategy re
 │                                  (FastAPI)       (6 sizing models)    │
 └───────────────────────────────────────────────────────────────────────┘
          ▲                                                ▼
-   live_trader/                                      dashboard/
-  (daily runner)                                   (Next.js UI)
+ backend/live_trader/                                 src/ (repo root)
+  (daily runner)                                     (Next.js UI)
          ▲
- backtesting_engine/
+backend/backtesting_engine/
   (offline CSV)
 ```
 
@@ -34,12 +34,15 @@ A professional quantitative investment platform built for systematic strategy re
 
 ## Modules
 
+The React/Next.js app is the repository root package (`package.json`, `src/`);
+the Python trading platform lives under `backend/`.
+
 | Module | Purpose |
 |--------|---------|
-| `quant_platform/` | Institutional quant platform — research, risk, execution, governance |
-| `live_trader/` | Daily automated trading bot (paper & live) |
-| `backtesting_engine/` | Lightweight offline backtester with CSV data |
-| `dashboard/` | Next.js web UI for live monitoring, research, and fund governance |
+| `backend/quant_platform/` | Institutional quant platform — research, risk, execution, governance |
+| `backend/live_trader/` | Daily automated trading bot (paper & live) |
+| `backend/backtesting_engine/` | Lightweight offline backtester with CSV data |
+| `src/` | Next.js web UI for live monitoring, research, and fund governance |
 
 ---
 
@@ -138,6 +141,7 @@ quant_platform/
 ### Setup
 
 ```bash
+cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r quant_platform/requirements.txt
@@ -146,6 +150,7 @@ pip install -r quant_platform/requirements.txt
 ### Start the API backend
 
 ```bash
+# from backend/
 uvicorn quant_platform.api.main:app --reload --port 8000
 ```
 
@@ -916,9 +921,9 @@ A Next.js web UI with pages for every layer of the platform.
 ### Run
 
 ```bash
-cd dashboard
-npm install
-npm run dev          # http://localhost:3000
+# from the repository root — this is the root package
+pnpm install
+pnpm dev              # http://localhost:3000
 ```
 
 ---
@@ -981,6 +986,7 @@ pipeline.deploy_live("strat-001", allocation_pct=0.05)
 ## Strategy Research
 
 ```python
+# run from backend/
 from quant_platform.research.strategy_lab import StrategyLab
 from quant_platform.strategies.examples import RSIMeanReversionStrategy
 import yaml
@@ -1066,6 +1072,7 @@ A standalone daily trading bot that runs independently of the quant platform.
 ### Commands
 
 ```bash
+# from backend/
 python -m live_trader.main              # Run one cycle now
 python -m live_trader.main --dry-run    # Signals only, no execution
 python -m live_trader.main --schedule   # Run daily at 21:00 UTC
@@ -1073,7 +1080,7 @@ python -m live_trader.main --status     # Print portfolio status
 python -m live_trader.main --reset      # Reset to starting capital
 ```
 
-### Configuration (`live_trader/config.yaml`)
+### Configuration (`backend/live_trader/config.yaml`)
 
 ```yaml
 trading:
@@ -1101,7 +1108,7 @@ risk:
 A lightweight offline backtester for rapid CSV-based strategy exploration.
 
 ```bash
-cd backtesting_engine
+cd backend/backtesting_engine
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
