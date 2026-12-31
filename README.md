@@ -4,6 +4,27 @@ A professional quantitative investment platform built for systematic strategy re
 
 ---
 
+## Verification Status
+
+This is a large system built and extended over several months; not every subsystem has been run to completion, and an unexamined "it all works" claim is worse than an honest account of what's actually been proven — the same anti-overfitting discipline the trading logic itself enforces (see Design Principles, below) applied to the documentation. This is the honest breakdown as of 2027-01-01:
+
+**Verified — real execution, real output on disk, checked directly against the database and filesystem:**
+- **Backtesting engine + alpha factory**: `alpha_backtest_results` holds 83 real backtest runs with full equity-curve arrays and derived risk metrics (Sharpe 0.84–15.99, drawdowns computed, not placeholders); `strategy_candidates` (1,148 rows), `alpha_candidates` (145 rows), and `scanner_rankings` (446 rows) confirm repeated real use over time, not a one-off demo run.
+- **Reproducibility / Monte Carlo**: a real audit (`docs/p2-reproducibility-fixes-2026-07-04.md`) found and fixed genuine non-determinism bugs — unseeded `np.random` inside the Monte Carlo ruin calculation, and a wall-clock-dependent fallback date affecting after-cost Sharpe — with 6 new regression tests added and the full suite verified green (527 passed).
+- **Simulated (non-broker) paper trading**: `paper_trading_trades` has 5 real trades with real tickers, realistic prices, computed P&L, and cited signal reasoning.
+
+**Partially verified — the mechanism genuinely runs, but a specific claim needs qualifying:**
+- **Walk-forward optimization**: the logic executes and has real downstream effects (reflected in the backtest results above), but the dedicated `wfo_results`/`regime_wfo_results` tables meant to persist a final WFO report are both empty. Accurate framing: "walk-forward optimization runs and influences results," not "walk-forward results are logged to a dedicated report table."
+- **IBKR Client Portal Gateway paper trading**: connected successfully at least once (2026-07-05, paper account `DUQ844775`, a real position snapshot recorded). A formal 30-day paper-trading pilot was declared (`state/paper_trading_pilot.json`, frozen config, explicit no-new-features rule), but by 2026-07-08 the gateway was unauthenticated, and `ibkr_paper_orders`/`ibkr_paper_decisions` are both empty — there is no evidence the 30-day pilot ran to completion. Accurate framing: "built a real IBKR paper-trading integration and connected it successfully," not "completed an ongoing paper-trading track record."
+
+**Not yet verified — implemented in code, but no execution evidence found on disk:**
+- **ML ensemble** (XGBoost/LightGBM/RF): `ml_model_versions` has 0 rows; no trained model artifact was found.
+- **Strategy-level portfolio construction** (Risk Parity, Kelly, HRP, Black-Litterman): `portfolio_allocations`, `portfolio_snapshots`, and `rebalance_events` are all 0 rows.
+
+If you're reading this before an interview: lead with the first section, qualify the second precisely if asked, and don't claim the third until it's actually been run.
+
+---
+
 ## Architecture
 
 ```
